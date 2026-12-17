@@ -1,0 +1,53 @@
+{
+  "git": {
+    "deploymentEnabled": {
+      "codex/tiktok-icon-consistency": false,
+      "codex/transactional-customer-email": false,
+      "codex/linkedin-production-release": false,
+      "codex/linkedin-marketing-plan": false,
+      "codex/marketing-plan-action-handoff": false,
+      "codex/native-plan-video-generation": false,
+      "codex/youtube-owner-refresh-diagnostic": false,
+      "codex/youtube-canonical-oauth": false,
+      "codex/youtube-native-mp4-upload": false,
+      "codex/youtube-resumable-uploads": false,
+      "fix/instagram-token-renewal": false,
+      "codex/scheduled-worker-config-drift": false,
+      "fix/mara-automation-launch": false,
+      "fix/automation-mode-normalization": false,
+      "codex/mara-launch-readiness": false,
+      "merge-main-2026-10-31": false,
+      "codex/combined-auth-release": false,
+      "codex/customer-launch-polish-v2": false,
+      "docs/privacy-tiktok-interim": false,
+      "fix/login-unconfirmed-email": false,
+      "security/auth-hardening": false,
+      "security/notification-templates": false,
+      "fix/instagram-callbacks-narrow": false,
+      "feature/track-a-make-one-post": false,
+      "feature/track-a8b-unified-library": false,
+      "feature/track-a3-teach-mara": false,
+      "feature/track-a-calendar-links": false,
+      "feature/postonce-tiktok-adapter": false,
+      "feature/postonce-prod-integration": false,
+      "integration/postonce-publishing-off": false,
+      "feature/postonce-pilot-safeguards": false,
+      "release/postonce-customer-activation": false,
+      "development/phase-4-customer-experience": false
+    }
+  },
+  "crons": [
+    {
+      "path": "/api/cron/weekly-plans",
+      "schedule": "0 3 * * *"
+    },
+    {
+      "path": "/api/cron/trend-collection",
+      "schedule": "0 4 * * *"
+    },
+    {
+      "path": "/api/cron/linkedin-publish",
+      "schedule": "*/5 * * * *"
+    }
+  ]
+}

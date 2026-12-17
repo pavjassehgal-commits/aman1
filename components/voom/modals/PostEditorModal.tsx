@@ -1,0 +1,894 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useModal } from "@/lib/voom/modal";
+import { Btn, Card, Chip, Field, Input, Tag, Textarea } from "@/components/voom/ui/primitives";
+import { ModalBody, ModalFoot, ModalHead, ModalShell } from "@/components/voom/ui/Modal";
+import { Icon } from "@/components/voom/icons";
+import { formatAspectRatio, POST_FORMATS, type PostFormat } from "@/lib/post/core";
+import { formatIngestionClientError } from "@/lib/media/ingestion-error";
+import { checkSchedule, minScheduleDate, minScheduleTime } from "@/lib/voom/schedule-guard";
+import { DEFAULT_TIMEZONE, formatLocalTime, isoToLocalDate } from "@/lib/voom/timezone";
+import { GenerationPanel, type ClientGeneration } from "./GenerationPanel";
+import { CREDIT_COSTS } from "@/lib/billing/credits";
+import { primaryApproveLabel } from "@/lib/voom/editor/channel-rules";
+import { UNAVAILABLE_CHANGE_PORT, type ChangeRequestPort } from "@/lib/voom/editor/change-request";
+import { VersionStrip, type StripVersion } from "@/components/voom/editor/VersionStrip";
+import { ChangeBox } from "@/components/voom/editor/ChangeBox";
+
+interface PostVisual {
+  displayName: string;
+  mimeType: string;
+  byteSize: number;
+  format: PostFormat;
+  previewUrl: string | null;
+}
+
+interface Post {
+  id: string;
+  contentVersion: number;
+  timeZone?: string;
+  kind: "instagram_post" | "reel" | "story";
+  typeLabel: string;
+  concept: string;
+  caption: string;
+  cta: string;
+  hashtags: string[];
+  format: PostFormat;
+  origin: "mara" | "own_asset" | "existing_content";
+  originLabel: string;
+  status: "draft" | "approved" | "rejected";
+  internalState: "draft" | "approved" | "scheduled_internal" | "ready_to_publish";
+  internalStateLabel: string;
+  scheduledAt: string | null;
+  visual: PostVisual | null;
+  visualReady: boolean;
+  mediaBrief: string;
+}
+
+const STATE_TONE: Record<Post["internalState"], string> = {
+  draft: "t-amber",
+  approved: "t-blue",
+  scheduled_internal: "t-green",
+  ready_to_publish: "t-green",
+};
+
+const STORY_ASPECT = 9 / 16;
+const STORY_ASPECT_TOLERANCE = 0.34;
+const STORY_MAX_VIDEO_SECONDS = 60;
+
+/**
+ * Wave 2.3 unified editor (Instagram Post / Reel / Story).
+ *
+ * - Media operations (upload, remove, generate, format, source, video
+ *   completion) refresh the saved post but never replace title, caption,
+ *   CTA, hashtags, brief or schedule the owner is still typing.
+ * - Approve saves first: unsaved edits are saved against the version the
+ *   owner opened, then exactly that newly saved version is approved.
+ * - The version strip and the change box (Meeting point 2) share the same
+ *   frame for every channel; the change box stays hidden until Track B's
+ *   engine provides a port for the account.
+ */
+export function PostEditorModal({ postId, onChanged, changePort = UNAVAILABLE_CHANGE_PORT }: { postId: string; onChanged?: () => void; changePort?: ChangeRequestPort }) {
+  const { close } = useModal();
+  const fileRef = useRef<HTMLInputElement>(null);
+  const [businessTimeZone, setBusinessTimeZone] = useState(DEFAULT_TIMEZONE);
+  const [post, setPost] = useState<Post | null>(null);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [concept, setConcept] = useState("");
+  const [caption, setCaption] = useState("");
+  const [cta, setCta] = useState("");
+  const [hashtags, setHashtags] = useState("");
+  const [format, setFormat] = useState<PostFormat>("1:1");
+  const [date, setDate] = useState("");
+  const [time, setTime] = useState("");
+  const [mediaBrief, setMediaBrief] = useState("");
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  /** Instagram Posts only: where the visual comes from. Sent with the next upload; switched on the server once a visual exists. */
+  const [source, setSource] = useState<"own_asset" | "existing_content">("own_asset");
+  const [videoJob, setVideoJob] = useState<{ preparing: boolean; generation: ClientGeneration | null } | null>(null);
+  const [versions, setVersions] = useState<StripVersion[]>([]);
+  const [viewingVersion, setViewingVersion] = useState<string | null>(null);
+
+  const applyPost = useCallback((view: Post, preserveEditor = false) => {
+    if (view.timeZone) setBusinessTimeZone(view.timeZone);
+    const timeZone = view.timeZone ?? businessTimeZone;
+    setPost(view);
+    // A visual response must not replace text typed while generation was running.
+    if (preserveEditor) return;
+    setConcept(view.concept);
+    setCaption(view.caption);
+    setCta(view.cta);
+    setHashtags(view.hashtags.join(" "));
+    setFormat(view.format);
+    setMediaBrief(view.mediaBrief ?? "");
+    if (view.origin === "existing_content" || view.origin === "own_asset") setSource(view.origin);
+    const when = view.scheduledAt ? new Date(view.scheduledAt) : null;
+    setDate(when ? isoToLocalDate(view.scheduledAt!, timeZone) : "");
+    setTime(when ? toTimeInput(view.scheduledAt!, timeZone) : "");
+  }, [businessTimeZone]);
+
+  const load = useCallback(async (preserveEditor = false) => {
+    try {
+      const response = await fetch(`/api/posts/${encodeURIComponent(postId)}`, { cache: "no-store" });
+      const body = (await response.json()) as { post?: Post; error?: string };
+      if (!response.ok || !body.post) throw new Error(body.error ?? "That post couldn't load.");
+      applyPost(body.post, preserveEditor);
+      setError("");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "That post couldn't load.");
+    }
+  }, [postId, applyPost]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => void load(), 0);
+    return () => window.clearTimeout(timer);
+  }, [load]);
+
+  useEffect(() => {
+    if (!post || (post.kind !== "reel" && post.kind !== "story")) return;
+    let active = true;
+    void fetch(`/api/posts/${encodeURIComponent(postId)}/generation`, { cache: "no-store" })
+      .then((response) => response.json())
+      .then((body: { generation?: ClientGeneration | null }) => {
+        if (active && body.generation) setVideoJob((current) => current ?? { preparing: false, generation: body.generation! });
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [post, postId]);
+
+  // Version strip: read-only picture history for image posts. A failed read
+  // only hides the strip; it never blocks editing.
+  const versionKey = post && post.kind === "instagram_post" && post.visualReady ? `${post.contentVersion}:${post.visual?.displayName ?? ""}` : null;
+  useEffect(() => {
+    if (!versionKey) return;
+    let active = true;
+    void fetch(`/api/posts/${encodeURIComponent(postId)}/versions`, { cache: "no-store" })
+      .then(async (response) => (response.ok ? ((await response.json()) as { versions?: StripVersion[] }) : null))
+      .then((body) => {
+        if (!active) return;
+        setVersions(Array.isArray(body?.versions) ? body.versions : []);
+        setViewingVersion(null);
+      })
+      .catch(() => { if (active) setVersions([]); });
+    return () => { active = false; };
+  }, [postId, versionKey]);
+
+  async function startVideoJob() {
+    if (!post) return;
+    setVideoJob({ preparing: true, generation: null });
+    setError("");
+    setNotice("");
+    try {
+      const response = await fetch(`${endpoint}/generate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ media: "video", brief: mediaBrief, idempotencyKey: crypto.randomUUID() }),
+      });
+      const body = (await response.json()) as {
+        generation?: ClientGeneration | null;
+        post?: Post;
+        error?: string;
+        code?: string;
+        creditsNeeded?: number;
+        message?: string;
+      };
+      if (!response.ok || !body.generation) {
+        // Handle 402 insufficient credits with specific message
+        if (response.status === 402) {
+          throw new Error(body.error ?? `You need ${body.creditsNeeded ?? CREDIT_COSTS.video} credits.`);
+        }
+        throw new Error(body.error ?? "Voom couldn't start that video safely.");
+      }
+      if (body.post) applyPost(body.post);
+      setVideoJob({ preparing: false, generation: body.generation });
+      setNotice(body.message ?? "MARA started generating this video. This can take a few minutes.");
+      onChanged?.();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Voom couldn't start that video safely.");
+      setVideoJob(null);
+    }
+  }
+
+  const videoJobActive = Boolean(
+    videoJob && (videoJob.preparing || videoJob.generation?.phase === "generating" || videoJob.generation?.phase === "processing" || videoJob.generation?.phase === "preparing"),
+  );
+
+  async function generateImage() {
+    setBusy("mara");
+    setError("");
+    setNotice("");
+    try {
+      const response = await fetch(`${endpoint}/generate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ brief: mediaBrief, preserveCopy: true, idempotencyKey: crypto.randomUUID() }),
+      });
+      const body = (await response.json()) as {
+        post?: Post;
+        error?: string;
+        code?: string;
+        creditsNeeded?: number;
+        message?: string;
+      };
+      if (!response.ok) {
+        if (response.status === 402) {
+          throw new Error(body.error ?? `You need ${body.creditsNeeded ?? CREDIT_COSTS.image} credits.`);
+        }
+        throw new Error(body.error ?? "MARA couldn't create that visual.");
+      }
+      if (body.post) applyPost(body.post, true);
+      setNotice(body.message ?? "MARA created this visual. It is stored privately in Voom. Nothing was published.");
+      onChanged?.();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "MARA couldn't create that visual.");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  /** Permanent delete: the server refuses in-flight or published posts, so a refusal shows as an error and nothing changes. */
+  async function deletePost() {
+    setBusy("delete");
+    setError("");
+    setNotice("");
+    try {
+      const response = await fetch(endpoint, { method: "DELETE" });
+      const body = (await response.json()) as { deleted?: boolean; error?: string };
+      if (!response.ok || !body.deleted) throw new Error(body.error ?? "Voom couldn't delete that post. Please retry.");
+      onChanged?.();
+      close();
+    } catch (reason) {
+      setConfirmDelete(false);
+      setError(reason instanceof Error ? reason.message : "Voom couldn't delete that post. Please retry.");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function send(url: string, init: RequestInit | undefined, action: string, okMessage: string) {
+    setBusy(action);
+    setError("");
+    setNotice("");
+    try {
+      const response = await fetch(url, init);
+      const body = (await response.json()) as { post?: Post; error?: string; code?: string; requestId?: string; message?: string; disclosure?: string };
+      if (!response.ok) throw new Error(formatIngestionClientError({ error: body.error, code: body.code }, "That didn't work. Please retry."));
+      if (body.post) {
+        setPost(body.post);
+        // Only a save or approval writes the owner's text, so only those
+        // responses refresh the fields. Media, format, source and cancel
+        // responses update saved authority (version, visual, state) but never
+        // the text or schedule the owner is still editing.
+        if (action === "format") setFormat(body.post.format);
+        if (action === "save" || action === "approve") {
+          setConcept(body.post.concept);
+          setCaption(body.post.caption);
+          setCta(body.post.cta);
+          setHashtags(body.post.hashtags.join(" "));
+          setFormat(body.post.format);
+          setMediaBrief(body.post.mediaBrief ?? "");
+          const when = body.post.scheduledAt ? new Date(body.post.scheduledAt) : null;
+          setDate(when ? isoToLocalDate(body.post.scheduledAt!, businessTimeZone) : "");
+          setTime(when ? toTimeInput(body.post.scheduledAt!, businessTimeZone) : "");
+        }
+      }
+      const message = action === "save" && body.post?.status === "rejected"
+        ? "Changes saved. Approval remains cancelled."
+        : body.message ?? okMessage;
+      setNotice(`${message}${body.disclosure ? ` ${body.disclosure}` : ""}`);
+      if (action === "cancel") window.dispatchEvent(new Event("voom:data-changed"));
+      onChanged?.();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "That didn't work. Please retry.");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  const endpoint = `/api/posts/${encodeURIComponent(postId)}`;
+  const isStory = post?.kind === "story";
+  const approvalCancelled = post?.status === "rejected";
+  const cancelledExplanation = "This post was cancelled or rejected and cannot be approved again. Create a new post from Create, then save and review it before approving.";
+
+  /**
+   * "Go back to a version": the server switches the picture only if the post
+   * is still at the version the owner sees. Typed text and schedule are kept
+   * (this is a media operation). A refusal re-reads the saved post so the
+   * strip and state are truthful, again without touching typed text.
+   */
+  async function restoreVersion(versionId: string) {
+    if (!post) return;
+    setBusy("restore");
+    setError("");
+    setNotice("");
+    try {
+      const response = await fetch(endpoint, { method: "PATCH", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "restore_version", versionId, contentVersion: post.contentVersion }) });
+      const body = (await response.json()) as { post?: Post; error?: string; message?: string };
+      if (!response.ok || !body.post) throw new Error(body.error ?? "Voom couldn't switch the picture. Nothing was published; please retry.");
+      applyPost(body.post, true);
+      setNotice(body.message ?? "Picture switched. Review and approve the post again before it can publish.");
+      onChanged?.();
+      window.dispatchEvent(new Event("voom:data-changed"));
+    } catch (reason) {
+      // Re-read saved authority first (keeping typed text), then show why the
+      // switch was refused — load() clears errors when it succeeds.
+      await load(true);
+      setError(reason instanceof Error ? reason.message : "Voom couldn't switch the picture. Nothing was published; please retry.");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  function hasUnsavedEdits(): boolean {
+    if (!post) return false;
+    const savedDate = post.scheduledAt ? isoToLocalDate(post.scheduledAt, businessTimeZone) : "";
+    const savedTime = post.scheduledAt ? toTimeInput(post.scheduledAt, businessTimeZone) : "";
+    return concept !== post.concept || caption !== post.caption || cta !== post.cta || hashtags !== post.hashtags.join(" ")
+      || format !== post.format || mediaBrief !== (post.mediaBrief ?? "") || date !== savedDate || time !== savedTime;
+  }
+
+  /**
+   * Approve saves first. Unsaved edits are saved against the content version
+   * the owner opened (a newer version elsewhere is refused, not overwritten);
+   * then exactly the version that save produced is approved. If the save
+   * fails, nothing is approved.
+   */
+  async function approveReviewedPost() {
+    if (!post) return;
+    if (approvalCancelled) {
+      setError(cancelledExplanation);
+      return;
+    }
+    let version = post.contentVersion;
+    if (hasUnsavedEdits()) {
+      setError("");
+      setNotice("");
+      const attempt = validatedSchedule();
+      if (!attempt.ok) return;
+      setBusy("approve");
+      try {
+        const response = await fetch(endpoint, { method: "PATCH", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ...JSON.parse(attempt.body), contentVersion: post.contentVersion }) });
+        const body = (await response.json()) as { post?: Post; error?: string };
+        if (!response.ok || !body.post) throw new Error(body.error ?? "Voom couldn't save your changes, so nothing was approved. Please retry.");
+        applyPost(body.post);
+        if (body.post.status === "rejected") throw new Error(cancelledExplanation);
+        onChanged?.();
+        if (body.post.status === "approved") {
+          // A schedule-only change of an approved post keeps the owner's approval.
+          setNotice("Rescheduled. Your approval still covers this post.");
+          setBusy(null);
+          return;
+        }
+        version = body.post.contentVersion;
+      } catch (reason) {
+        setError(reason instanceof Error ? reason.message : "Voom couldn't save your changes, so nothing was approved. Please retry.");
+        setBusy(null);
+        return;
+      }
+      setBusy(null);
+    }
+    await send(endpoint, { method: "PATCH", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "approve", contentVersion: version }) }, "approve", "Approved inside Voom.");
+  }
+
+  function validatedSchedule(): { body: string; ok: true } | { body: null; ok: false } {
+    if (!date) return { ok: true, body: JSON.stringify(savePayload(null)) };
+    const check = checkSchedule({ date, time, timeZone: businessTimeZone, original: post?.scheduledAt });
+    if (!check.ok) {
+      setError(check.error);
+      return { ok: false, body: null };
+    }
+    return { ok: true, body: JSON.stringify(savePayload(check.publishAt)) };
+  }
+
+  function savePayload(scheduledAt: string | null) {
+    return {
+      action: "save",
+      concept,
+      ...(isStory
+        ? {}
+        : {
+            caption,
+            cta,
+            hashtags: hashtags.split(/[\s,]+/).filter(Boolean),
+          }),
+      format,
+      scheduledAt,
+      brief: mediaBrief,
+    };
+  }
+
+  function submitSave() {
+    setError("");
+    setNotice("");
+    const attempt = validatedSchedule();
+    if (!attempt.ok) return;
+    void send(endpoint, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: attempt.body }, "save", "Saved as a draft.");
+  }
+
+  async function uploadFile(file: File, origin: "own_asset" | "existing_content") {
+    if (isStory) {
+      const problem = await checkStoryFile(file);
+      if (problem) {
+        setError(problem);
+        return;
+      }
+    }
+    const form = new FormData();
+    form.set("file", file);
+    form.set("origin", origin);
+    await send(`${endpoint}/asset`, { method: "POST", body: form }, "upload", "Stored privately in Voom.");
+  }
+
+  async function chooseSource(value: "own_asset" | "existing_content") {
+    setSource(value);
+    if (!post?.visual) {
+      setError("");
+      setNotice(value === "existing_content" ? "Source set to Existing content. It applies to the visual you upload next." : "Source set to My own asset.");
+      return;
+    }
+    await send(
+      endpoint,
+      { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "source", origin: value }) },
+      "source",
+      "Source updated.",
+    );
+  }
+
+  async function chooseFormat(value: PostFormat) {
+    setFormat(value);
+    await send(
+      endpoint,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "save", format: value }),
+      },
+      "format",
+      `Format set to ${value}.`,
+    );
+  }
+
+  const isPost = post?.kind === "instagram_post";
+  const viewedOlder = versions.find((version) => version.id === viewingVersion && !version.current) ?? null;
+  const isReel = post?.kind === "reel";
+  const videoKind: "reel" | "story" | null = isReel ? "reel" : isStory ? "story" : null;
+  const formatChoices = post?.kind === "story" ? (["9:16"] as PostFormat[]) : (POST_FORMATS as readonly PostFormat[]).filter((value) => value !== "9:16");
+
+  return (
+    <ModalShell wide maxWidth={760} escapeToClose={false}>
+      <ModalHead
+        title={
+          <>
+            <span className="mb-2 flex flex-wrap gap-1.5">
+              {isStory ? <Tag tone="t-story">Story</Tag> : null}
+              <Tag tone={isStory ? "t-grey" : "t-brand"}>{post?.typeLabel ?? "Content"}</Tag>
+              {post ? <Tag tone={approvalCancelled ? "t-grey" : STATE_TONE[post.internalState]}>{approvalCancelled ? "Approval cancelled" : post.internalStateLabel}</Tag> : null}
+              {post ? <Tag tone="t-grey">{post.originLabel}</Tag> : null}
+            </span>
+            <div>{concept || "Untitled"}</div>
+          </>
+        }
+        sub="Saved inside Voom only. Nothing is published to Instagram."
+        onClose={close}
+      />
+      <ModalBody>
+        {approvalCancelled ? <p className="mb-3.5 rounded-xl bg-surface-2 px-3.5 py-2.5 text-sm text-text-2">{cancelledExplanation}</p> : null}
+        {error ? (
+          <div role="alert" className="mb-3.5 rounded-xl border border-red/35 bg-red/10 px-3.5 py-2.5 text-sm text-red">
+            {error}
+            {error.includes("credits") && (
+              <div className="mt-2">
+                <Btn variant="outline" size="sm" onClick={() => window.location.assign("/app/pricing")}>
+                  View plans & credits
+                </Btn>
+              </div>
+            )}
+          </div>
+        ) : null}
+        {notice ? (
+          <div role="status" className="mb-3.5 rounded-xl border border-green/35 bg-green/10 px-3.5 py-2.5 text-sm text-green">
+            {notice}
+          </div>
+        ) : null}
+        {!post && !error ? <div className="py-10 text-center text-sm text-text-3">Loading this post…</div> : null}
+
+        {post ? (
+          <div className="grid gap-5 md:grid-cols-[300px_1fr]">
+            <div>
+              <h3 className="mb-2 text-xs font-semibold text-text-2">Preview</h3>
+              <div className="overflow-hidden rounded-2xl border border-line bg-surface-2">
+                <div className={`grid w-full place-items-center bg-black/90 ${isStory ? "mx-auto max-w-[260px]" : ""}`} style={{ aspectRatio: formatAspectRatio(format) }}>
+                  {viewedOlder?.previewUrl ? (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img src={viewedOlder.previewUrl} alt={`Picture ${viewedOlder.label}`} className="h-full w-full object-cover" />
+                  ) : post.visual?.previewUrl ? (
+                    post.visual.mimeType.startsWith("video/") ? (
+                      <video src={post.visual.previewUrl} controls playsInline className="h-full w-full object-cover" />
+                    ) : (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img src={post.visual.previewUrl} alt={post.visual.displayName} className="h-full w-full object-cover" />
+                    )
+                  ) : (
+                    <span className="px-4 text-center text-xs text-text-3">No visual yet. Nothing shows here until Voom stores the bytes.</span>
+                  )}
+                </div>
+              </div>
+              <VersionStrip
+                versions={versions}
+                viewingId={viewingVersion}
+                onView={setViewingVersion}
+                onRestore={(versionId) => void restoreVersion(versionId)}
+                restoring={busy === "restore"}
+                restoreDisabled={busy !== null}
+                approved={post.status === "approved"}
+              />
+              <ChangeBox
+                port={changePort}
+                draftId={postId}
+                savedContentVersion={post.contentVersion}
+                dirty={hasUnsavedEdits()}
+                baseVersionId={versions.find((version) => version.current)?.id ?? null}
+                disabled={busy !== null || post.kind !== "instagram_post"}
+                onUpload={() => fileRef.current?.click()}
+                onResult={(result) => {
+                  if (result.ok) { setNotice(result.message); void load(true); onChanged?.(); }
+                  else setError(result.message);
+                }}
+              />
+              <p className="mt-2 text-[11.5px] leading-relaxed text-text-3">
+                {isStory
+                  ? "Instagram Story · 9:16 full screen · expires 24 hours after publishing"
+                  : post.visual
+                    ? `${post.visual.displayName} · ${(post.visual.byteSize / 1024).toFixed(0)} KB · private signed preview`
+                    : "Private previews are short-lived signed URLs. The file path is never sent to your browser."}
+              </p>
+
+              {isPost ? (
+                <div className="mt-3.5">
+                  <h3 className="mb-1.5 text-xs font-semibold text-text-2">Source</h3>
+                  <p className="mb-1.5 text-[11px] leading-relaxed text-text-3">
+                    Existing content is a photo you already shot: MARA can then suggest a caption, CTA and timing for it. When image reading is on, she first looks at a small copy of the photo, sent once to Voom&apos;s AI provider.
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    <Chip active={source === "own_asset"} disabled={busy !== null} onClick={() => void chooseSource("own_asset")}>
+                      My own asset
+                    </Chip>
+                    <Chip active={source === "existing_content"} disabled={busy !== null} onClick={() => void chooseSource("existing_content")}>
+                      Existing content
+                    </Chip>
+                  </div>
+                </div>
+              ) : null}
+
+              <div className="mt-3.5">
+                <h3 className="mb-1.5 text-xs font-semibold text-text-2">Format</h3>
+                {isStory ? (
+                  <p className="mb-1.5 text-[11px] leading-relaxed text-text-3">Instagram Stories are 9:16 full screen. Voom keeps this format locked.</p>
+                ) : (
+                  <p className="mb-1.5 text-[11px] leading-relaxed text-text-3">Saved with the draft, so it is still {format} when you come back — even before a visual exists.</p>
+                )}
+                <div className="flex flex-wrap gap-1.5">
+                  {formatChoices.map((value) => (
+                    <Chip key={value} active={format === value} onClick={() => void chooseFormat(value)}>
+                      {value}
+                    </Chip>
+                  ))}
+                </div>
+              </div>
+
+              <div className="mt-3.5 space-y-2">
+                {(isPost || isStory) && !post.visualReady ? (
+                  <Btn variant="primary" size="sm" block disabled={busy === "mara" || videoJobActive} onClick={() => void generateImage()}>
+                    <Icon name="spark" size={14} /> {busy === "mara" ? "MARA is working…" : `Generate image with MARA · ${CREDIT_COSTS.image} credits`}
+                  </Btn>
+                ) : null}
+
+                {(isReel || isStory) && !videoJobActive ? (
+                  <Btn variant="primary" size="sm" block disabled={busy !== null} onClick={() => void startVideoJob()}>
+                    <Icon name="spark" size={14} />{" "}
+                    {post.visual?.mimeType.startsWith("video/") ? `Regenerate video with MARA · ${CREDIT_COSTS.video} credits` : `Generate video with MARA · ${CREDIT_COSTS.video} credits`}
+                  </Btn>
+                ) : null}
+
+                <input
+                  ref={fileRef}
+                  type="file"
+                  accept={isReel || isStory ? ".jpg,.jpeg,.png,.webp,.mp4,.mov" : ".jpg,.jpeg,.png,.webp"}
+                  className="hidden"
+                  onChange={(event) => {
+                    const file = event.target.files?.[0];
+                    event.target.value = "";
+                    if (file) void uploadFile(file, post.kind === "reel" || post.kind === "story" ? "existing_content" : source);
+                  }}
+                />
+                <Btn variant="outline" size="sm" block disabled={busy === "upload"} onClick={() => fileRef.current?.click()}>
+                  <Icon name="img" size={14} />{" "}
+                  {busy === "upload" ? "Storing…" : post.visualReady ? "Replace visual" : isStory ? "Upload image or video" : isReel ? "Import an existing video or image" : "Use my own asset"}
+                </Btn>
+
+                {post.origin === "existing_content" && !isStory ? (
+                  <Btn
+                    variant="outline"
+                    size="sm"
+                    block
+                    disabled={busy === "suggest"}
+                    onClick={async () => {
+                      setBusy("suggest");
+                      setError("");
+                      setNotice("");
+                      try {
+                        const response = await fetch(`${endpoint}/suggest`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ brief: mediaBrief }) });
+                        const body = (await response.json()) as {
+                          suggestion?: { caption: string; cta: string; hashtags: string[]; suggestedPublishAt: string | null; timingReason?: string };
+                          error?: string;
+                          disclosure?: string;
+                          /** Slice 5b: what the vision model saw in the photo, when it looked. */
+                          visualDescription?: string;
+                        };
+                        if (!response.ok || !body.suggestion) throw new Error(body.error ?? "MARA couldn't suggest copy.");
+                        setCaption(body.suggestion.caption);
+                        setCta(body.suggestion.cta);
+                        setHashtags(body.suggestion.hashtags.join(" "));
+                        if (body.suggestion.suggestedPublishAt) {
+                          const when = body.suggestion.suggestedPublishAt;
+                          setDate(isoToLocalDate(when, businessTimeZone));
+                          setTime(toTimeInput(when, businessTimeZone));
+                        }
+                        // The timing reason also carries MARA's note when the purpose and the photo do not fit.
+                        setNotice(`${body.disclosure ?? "MARA suggested copy. Review it before saving."}${body.visualDescription ? ` MARA saw: ${body.visualDescription}` : ""}${body.suggestion.timingReason ? ` Timing: ${body.suggestion.timingReason}` : ""}`);
+                      } catch (reason) {
+                        setError(reason instanceof Error ? reason.message : "MARA couldn't suggest copy.");
+                      } finally {
+                        setBusy(null);
+                      }
+                    }}
+                  >
+                    <Icon name="spark" size={14} /> {busy === "suggest" ? "MARA is writing…" : "Suggest caption, CTA and timing"}
+                  </Btn>
+                ) : null}
+
+                {post.visualReady ? (
+                  confirmRemove ? (
+                    <div className="rounded-xl border border-red/35 bg-red/10 p-2.5">
+                      <p className="text-[11.5px] leading-relaxed text-text-2">Remove this visual from the draft? The stored file is discarded and nothing is published.</p>
+                      <div className="mt-2 flex gap-2">
+                        <Btn variant="danger" size="sm" disabled={busy === "remove"} onClick={() => void send(`${endpoint}/asset`, { method: "DELETE" }, "remove", "Visual removed.")}>
+                          {busy === "remove" ? "Removing…" : "Yes, remove it"}
+                        </Btn>
+                        <Btn variant="ghost" size="sm" onClick={() => setConfirmRemove(false)}>
+                          Keep it
+                        </Btn>
+                      </div>
+                    </div>
+                  ) : (
+                    <Btn variant="ghost" size="sm" block onClick={() => setConfirmRemove(true)}>
+                      <Icon name="trash" size={14} /> Remove visual
+                    </Btn>
+                  )
+                ) : null}
+              </div>
+
+              {videoJob && videoKind ? (
+                <div className="mt-3.5">
+                  <GenerationPanel
+                    postId={postId}
+                    kind={videoKind}
+                    initial={videoJob.generation}
+                    preparing={videoJob.preparing}
+                    onSettled={() => {
+                      // Refresh the finished video without wiping typed text.
+                      void load(true);
+                      onChanged?.();
+                    }}
+                  />
+                </div>
+              ) : null}
+
+              {post.origin === "existing_content" && !isStory ? (
+                <p className="mt-3 rounded-xl bg-surface-2 px-3 py-2.5 text-[11.5px] leading-relaxed text-text-3">
+                  {mediaBrief.trim() ? "" : "Tell MARA what this post is for first; she writes a much better caption with it. "}
+                  Suggestions come from your brand and plan context plus, when image reading is on, one look at a small copy of a photo. Videos are never looked at. The note after each suggestion says what MARA saw, if anything.
+                </p>
+              ) : null}
+
+              {isStory ? (
+                <p className="mt-3 rounded-xl bg-surface-2 px-3 py-2.5 text-[11.5px] leading-relaxed text-text-3">
+                  Instagram does not support captions on Stories, so no caption is written or sent — the image or video is published exactly as stored.
+                </p>
+              ) : null}
+
+              <p className="mt-3 rounded-xl bg-surface-2 px-3 py-2.5 text-[11.5px] leading-relaxed text-text-3">
+                Credits are used only when Voom generates AI images or videos. Image {CREDIT_COSTS.image} credits, video {CREDIT_COSTS.video} credits.
+              </p>
+            </div>
+
+            <div>
+              {post.origin === "existing_content" && !isStory ? (
+                <Field label="What is this post for?" hint="The caption serves this. Saved with the draft. Max 800 characters.">
+                  <Textarea rows={3} maxLength={800} value={mediaBrief} onChange={(event) => setMediaBrief(event.target.value)} placeholder="e.g. Introducing our new sandwich to Gurgaon, or a weekend brunch reminder" />
+                </Field>
+              ) : (
+                <Field label="What should MARA create?" hint="Your direction for MARA. Saved with the draft so it survives reloads and regenerations. Max 800 characters.">
+                  <Textarea rows={3} maxLength={800} value={mediaBrief} onChange={(event) => setMediaBrief(event.target.value)} placeholder="e.g. Summer swimwear flat lay on sand, bright and family-friendly" />
+                </Field>
+              )}
+              <Field label="Title / concept">
+                <Input value={concept} maxLength={160} onChange={(event) => setConcept(event.target.value)} />
+              </Field>
+              {isStory ? (
+                <Card className="border-line bg-surface-2 p-3">
+                  <p className="text-[11.5px] leading-relaxed text-text-3">
+                    <b className="text-text-2">Instagram Story:</b> a 9:16 image (JPEG or PNG) or video (MP4, up to 60 seconds). Voom checks the file before storing it, schedules it once approved, and publishes it automatically at the scheduled time.
+                  </p>
+                </Card>
+              ) : (
+                <>
+                  <Field label="Caption">
+                    <Textarea rows={7} maxLength={2200} value={caption} onChange={(event) => setCaption(event.target.value)} />
+                  </Field>
+                  <Field label="Call to action" hint="One short action for the reader.">
+                    <Input value={cta} maxLength={160} onChange={(event) => setCta(event.target.value)} placeholder="Book a fitting this week" />
+                  </Field>
+                  <Field label="Hashtags" hint="Space separated, without the # symbol. Optional.">
+                    <Input value={hashtags} onChange={(event) => setHashtags(event.target.value)} placeholder="summerfit familyoutfit" />
+                  </Field>
+                </>
+              )}
+              <div className="grid gap-2.5 sm:grid-cols-2">
+                <Field label="Schedule date" hint={date === minScheduleDate(new Date(), businessTimeZone) ? "Today — pick a time later than now." : undefined}>
+                  <Input type="date" value={date} min={minScheduleDate(new Date(), businessTimeZone)} onChange={(event) => { setDate(event.target.value); setError(""); }} />
+                </Field>
+                <Field label="Time">
+                  <Input type="time" value={time} min={date ? (minScheduleTime(date, new Date(), businessTimeZone) ?? undefined) : undefined} onChange={(event) => { setTime(event.target.value); setError(""); }} />
+                </Field>
+              </div>
+
+              <Card className="border-line bg-surface-2 p-3">
+                <p className="text-[11.5px] leading-relaxed text-text-3">
+                  <b className="text-text-2">How Voom labels this:</b> Draft → Approved → Scheduled → Publishing → Published. With a schedule set and a visual stored, approving lets Voom publish to your connected Instagram account automatically at that time — never before you approve.
+                </p>
+              </Card>
+            </div>
+          </div>
+        ) : null}
+      </ModalBody>
+      <ModalFoot>
+        <Btn variant="ghost" onClick={close}>
+          Close
+        </Btn>
+        {post ? (
+          confirmDelete ? (
+            <div className="flex w-full flex-wrap items-center justify-end gap-2.5 rounded-xl border border-red/35 bg-red/10 px-3 py-2">
+              <p className="mr-auto text-[11.5px] leading-relaxed text-text-2">
+                Delete this post for good? Its caption, schedule and stored visual are removed. This cannot be undone.
+              </p>
+              <Btn variant="danger" size="sm" disabled={busy !== null} onClick={() => void deletePost()}>
+                {busy === "delete" ? "Deleting…" : "Yes, delete it"}
+              </Btn>
+              <Btn variant="ghost" size="sm" disabled={busy !== null} onClick={() => setConfirmDelete(false)}>
+                Keep it
+              </Btn>
+            </div>
+          ) : (
+          <>
+            <Btn variant="ghost" className="mr-auto text-red" disabled={busy !== null} onClick={() => setConfirmDelete(true)}>
+              <Icon name="trash" size={14} /> Delete post
+            </Btn>
+            {!approvalCancelled && post.internalState !== "draft" ? (
+              <Btn
+                variant="outline"
+                disabled={busy !== null}
+                onClick={() =>
+                  void send(
+                    endpoint,
+                    { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "cancel" }) },
+                    "cancel",
+                    "Approval cancelled. Voom will not publish this.",
+                  )
+                }
+              >
+                {busy === "cancel" ? "Cancelling…" : "Cancel approval"}
+              </Btn>
+            ) : null}
+            <Btn variant="outline" disabled={busy !== null} onClick={submitSave}>
+              {busy === "save" ? "Saving…" : approvalCancelled ? "Save changes" : "Save Draft"}
+            </Btn>
+            <Btn
+              variant="primary"
+              disabled={busy !== null || approvalCancelled}
+              onClick={() =>
+                void approveReviewedPost()
+              }
+            >
+              {primaryApproveLabel({ dirty: hasUnsavedEdits(), busy: busy === "approve" })}
+            </Btn>
+          </>
+          )
+        ) : null}
+      </ModalFoot>
+    </ModalShell>
+  );
+}
+
+async function checkStoryFile(file: File): Promise<string | null> {
+  const isVideo = file.type.startsWith("video/");
+  try {
+    if (isVideo) {
+      const meta = await new Promise<{ width: number; height: number; duration: number }>((resolve, reject) => {
+        const url = URL.createObjectURL(file);
+        const video = document.createElement("video");
+        video.preload = "metadata";
+        const done = (value: { width: number; height: number; duration: number }) => {
+          URL.revokeObjectURL(url);
+          resolve(value);
+        };
+        video.onloadedmetadata = () => done({ width: video.videoWidth, height: video.videoHeight, duration: video.duration });
+        video.onerror = () => {
+          URL.revokeObjectURL(url);
+          reject(new Error("metadata"));
+        };
+        video.src = url;
+      });
+      if (meta.duration > STORY_MAX_VIDEO_SECONDS) {
+        return `Instagram Stories support videos up to ${STORY_MAX_VIDEO_SECONDS} seconds. This one is ${Math.round(meta.duration)} seconds — trim it and try again.`;
+      }
+      if (!aspectLooksLikeStory(meta.width, meta.height)) {
+        return `Instagram Stories are 9:16 full screen. This video is ${meta.width}×${meta.height} (${ratioLabel(meta.width, meta.height)}) — export it in 9:16 (1080×1920) and try again.`;
+      }
+      return null;
+    }
+    const meta = await new Promise<{ width: number; height: number }>((resolve, reject) => {
+      const url = URL.createObjectURL(file);
+      const image = new Image();
+      const done = (value: { width: number; height: number }) => {
+        URL.revokeObjectURL(url);
+        resolve(value);
+      };
+      image.onload = () => done({ width: image.naturalWidth, height: image.naturalHeight });
+      image.onerror = () => {
+        URL.revokeObjectURL(url);
+        reject(new Error("metadata"));
+      };
+      image.src = url;
+    });
+    if (!aspectLooksLikeStory(meta.width, meta.height)) {
+      return `Instagram Stories are 9:16 full screen. This image is ${meta.width}×${meta.height} (${ratioLabel(meta.width, meta.height)}) — use a 9:16 (1080×1920) image.`;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function aspectLooksLikeStory(width: number, height: number): boolean {
+  if (!width || !height) return false;
+  const ratio = width / height;
+  return Math.abs(ratio - STORY_ASPECT) <= STORY_ASPECT * STORY_ASPECT_TOLERANCE;
+}
+
+function ratioLabel(width: number, height: number): string {
+  const gcd = (a: number, b: number): number => (b ? gcd(b, a % b) : a);
+  const divisor = gcd(width, height) || 1;
+  return `${Math.round(width / divisor)}:${Math.round(height / divisor)}`;
+}
+
+function toTimeInput(iso: string, timeZone = DEFAULT_TIMEZONE): string {
+  const label = formatLocalTime(iso, timeZone);
+  const match = label.match(/^(\d{1,2}):(\d{2})\s?(AM|PM)?$/i);
+  if (!match) return "";
+  let hour = Number(match[1]);
+  const minute = match[2];
+  const suffix = match[3]?.toUpperCase();
+  if (suffix === "PM" && hour < 12) hour += 12;
+  if (suffix === "AM" && hour === 12) hour = 0;
+  return `${String(hour).padStart(2, "0")}:${minute}`;
+}
