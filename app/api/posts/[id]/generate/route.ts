@@ -1,6 +1,6 @@
 import { loadStarterCreditState } from "@/lib/billing/starter";
 import { brandKitFailureResponse } from "@/lib/brand/context";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createAiProvider, AiError } from "@/lib/ai";
 import { createMediaProvider, getMediaConfig, MediaError } from "@/lib/media";
 import { getCurrentUser } from "@/lib/voom/server-data";
@@ -72,6 +72,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   let wantsVideo = false;
   let preserveRequested = false;
   let idempotencyToken: string = randomUUID();
+  let clientSuppliedIdempotencyKey = false;
   try {
     const body = await request.json() as { brief?: unknown; media?: unknown; idempotencyKey?: unknown; preserveCopy?: unknown };
     if (typeof body.brief === "string") {
@@ -80,7 +81,10 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     }
     wantsVideo = body.media === "video";
     preserveRequested = body.preserveCopy === true;
-    if (typeof body.idempotencyKey === "string" && body.idempotencyKey.trim()) idempotencyToken = body.idempotencyKey.trim();
+    if (typeof body.idempotencyKey === "string" && body.idempotencyKey.trim()) {
+      idempotencyToken = body.idempotencyKey.trim();
+      if (idempotencyToken.length >= 8 && idempotencyToken.length <= 200) clientSuppliedIdempotencyKey = true;
+    }
   } catch { /* an empty body is fine */ }
 
   const admin = createAdminClient();
@@ -153,6 +157,32 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
 
   const format = post.kind === "story" ? "9:16" : post.format;
   const generationId = randomUUID();
+  let imageIdempotencyKey = `post-studio:${id}:${generationId}`;
+  if (clientSuppliedIdempotencyKey) {
+    const digest = createHash("sha256").update(idempotencyToken).digest("hex");
+    imageIdempotencyKey = `post-studio-img:${id}:${digest}`;
+    const existing = await admin.from("mara_media_generations")
+      .select("id,status")
+      .eq("owner_user_id", user.id)
+      .eq("idempotency_key", imageIdempotencyKey)
+      .maybeSingle();
+    if (existing.data?.status === "completed") {
+      return Response.json({
+        post: await getPostDraft(admin, user.id, id),
+        message: "The visual from that request is already saved. Nothing was charged twice.",
+      });
+    }
+    if (existing.data?.status === "processing") {
+      return Response.json(
+        { error: "MARA is still finishing that visual request. Wait a moment — you won't be charged twice." },
+        { status: 409 },
+      );
+    }
+    if (existing.data?.status === "failed") {
+      // Previous attempt terminated and refunded its reservation; mint a fresh key for this explicit retry.
+      imageIdempotencyKey = `post-studio:${id}:${generationId}`;
+    }
+  }
 
   // Plan + credit check and reservation come FIRST — before any AI call and
   // before anything is written to the draft. A Free account is refused here
@@ -268,13 +298,30 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     prompt: visualPrompt.slice(0, 4000),
     aspect_ratio: format,
     status: "processing",
-    idempotency_key: `post-studio:${id}:${generationId}`,
+    idempotency_key: imageIdempotencyKey,
     spend_source: "user_request",
     estimated_cost_usd: estimateMediaCostUsd({ mediaType: "image" }),
   });
   if (queuedError) {
     await releaseReservationOnFailure(admin, user.id, generationId).catch(() => null);
-    return Response.json({ error: "Voom couldn't start that generation safely. Nothing changed." }, { status: 503 });
+    if (clientSuppliedIdempotencyKey && (queuedError as { code?: unknown }).code === "23505") {
+      const existing = await admin.from("mara_media_generations")
+        .select("status")
+        .eq("owner_user_id", user.id)
+        .eq("idempotency_key", imageIdempotencyKey)
+        .maybeSingle();
+      if (existing.data?.status === "completed") {
+        return Response.json({
+          post: await getPostDraft(admin, user.id, id),
+          message: "The visual from that request is already saved. Nothing was charged twice.",
+        });
+      }
+      return Response.json(
+        { error: "MARA is already handling that visual request. Wait a moment — you won't be charged twice." },
+        { status: 409 },
+      );
+    }
+    return Response.json({ error: "Voom couldn't start that generation safely. Nothing changed.", idempotencyReset: true }, { status: 503 });
   }
 
   let providerAttemptRecorded = false;
@@ -364,15 +411,17 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       return Response.json({
         post: await getPostDraft(admin, user.id, id),
         error: "MARA generated the visual, but Voom couldn't save the new caption, so your text is unchanged. Please retry.",
+        idempotencyReset: true,
       }, { status: 503 });
     }
     if (code === "not_configured") {
       return Response.json({
         post: await getPostDraft(admin, user.id, id),
         error: "The image provider is not configured, so no visual was generated. Your draft is unchanged.",
+        idempotencyReset: true,
       }, { status: 503 });
     }
-    if (code === "rate_limited") return Response.json({ error: "The image provider is busy. Wait a moment and retry. Your draft is unchanged." }, { status: 429 });
+    if (code === "rate_limited") return Response.json({ error: "The image provider is busy. Wait a moment and retry. Your draft is unchanged.", idempotencyReset: true }, { status: 429 });
     return Response.json({
       post: await getPostDraft(admin, user.id, id),
       error: "The visual could not be generated, so nothing was changed. Your draft is unchanged. Please retry.",

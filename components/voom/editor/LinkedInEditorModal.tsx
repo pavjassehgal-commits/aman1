@@ -65,6 +65,7 @@ export function LinkedInEditorModal({ draftId, onChanged }: { draftId: string; o
     setJob((rows.queue as LinkedInQueue[] | undefined)?.find((row) => row.draft_id === draftId) ?? null);
     setConfirmed(false);
     if (!keepTyping) {
+      setConfirmDiscard(false);
       setScheduleTouched(false);
       setText(found.content);
       // A recommended time is not approval; only a future one is prefilled.

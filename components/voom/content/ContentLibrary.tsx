@@ -12,6 +12,7 @@ import { useModal } from "@/lib/voom/modal";
 import { cx } from "@/lib/voom/cx";
 import { UnifiedEditor } from "@/components/voom/editor/UnifiedEditor";
 import { libraryWhenLabel, timeZoneLabel } from "@/lib/voom/library-view";
+import { safeTikTokPostUrl } from "@/lib/postonce/failure-copy";
 import { DEFAULT_TIMEZONE } from "@/lib/voom/timezone";
 
 type Tab = "all" | ContentBucket;
@@ -100,7 +101,7 @@ export function ContentLibrary({ items, limited, unavailable, performance, initi
         </>}
       />
 
-      <div className={cx("mb-5 grid grid-cols-2 gap-3 sm:gap-4", attentionCount > 0 ? "xl:grid-cols-5" : "xl:grid-cols-4")}>
+      <div className={attentionCount > 0 ? "mb-5 grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-5" : "mb-5 grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4"}>
         {/* When the library couldn't be read, its counts are unknown — never a false 0. */}
         <StatCard icon="file" value={unavailable ? "—" : items.length} label="Total content" tone="brand" />
         <StatCard icon="cal" value={unavailable ? "—" : counts.scheduled ?? 0} label="Scheduled" tone="blue" />
@@ -312,9 +313,12 @@ function ItemMenu({ item, onEdit }: { item: ContentItem; onEdit: () => void }) {
           {item.bucket === "published" && (item.channel === "instagram" || item.channel === "youtube") && (
             <Link role="menuitem" href="/app/results" className="flex items-center gap-2 rounded-[10px] px-3 py-2 text-[13.5px] text-text hover:bg-surface-3"><Icon name="bars" size={14} /> View results</Link>
           )}
-          {item.bucket === "published" && item.platformPostUrl && (
-            <a role="menuitem" href={item.platformPostUrl} target="_blank" rel="noopener noreferrer" className="flex items-center gap-2 rounded-[10px] px-3 py-2 text-[13.5px] text-text hover:bg-surface-3"><Icon name="arrow" size={14} /> View on TikTok</a>
-          )}
+          {(() => {
+            const safeUrl = item.bucket === "published" ? safeTikTokPostUrl(item.platformPostUrl) : null;
+            return safeUrl ? (
+              <a role="menuitem" href={safeUrl} target="_blank" rel="noopener noreferrer" className="flex items-center gap-2 rounded-[10px] px-3 py-2 text-[13.5px] text-text hover:bg-surface-3"><Icon name="arrow" size={14} /> View on TikTok</a>
+            ) : null;
+          })()}
         </div>
       )}
     </div>

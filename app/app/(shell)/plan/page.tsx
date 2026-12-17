@@ -31,7 +31,7 @@ export default async function PlanPage() {
   ]);
   if (!data) return null;
   const effectiveReadiness = (readiness ?? []).map((entry) =>
-    entry.channel === "tiktok" && !entry.connected && postOnce?.state === "connected"
+    entry.channel === "tiktok" && !entry.connected && postOnce?.state === "connected" && postOnce.businessId === data.business.id
       ? { ...entry, connected: true }
       : entry,
   );

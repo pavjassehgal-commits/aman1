@@ -63,8 +63,8 @@ export default async function ConnectionsPage() {
     getYouTubeConnection(admin, user.id, Boolean(youTubeConfig), youTubeConfig?.projectAudited === true).catch(() => null),
     getTikTokConnection(admin, user.id, Boolean(tikTokConfig), tikTokConfig?.appAudited === true).catch(() => null),
     getLinkedInConnection(admin, user.id, Boolean(linkedInConfig)).catch(() => null),
-    readPostOnceTikTokSummary(admin, user.id, postOnceAvailable),
-    hasPostOnceTikTokRelease(admin, user.id, postOnceAvailable),
+    readPostOnceTikTokSummary(admin, user.id, postOnceAvailable, data.business.id),
+    hasPostOnceTikTokRelease(admin, user.id, postOnceAvailable, data.business.id),
   ]);
   const showYouTube = featureVisible("youtube", selected.has("youtube") || hasOwnedYouTubeHistory(youTube));
   const showEmail = featureVisible("email", data.business.preferred_channels.some(name => name.toLowerCase() === "email"));
@@ -72,8 +72,9 @@ export default async function ConnectionsPage() {
   const tikTokDirectConnected = Boolean(tikTok?.connected) && Boolean(tikTok?.scopes.includes("video.publish"));
   const tikTokPostOnceConnected = postOnce.state === "connected";
   const tikTokPostOnceReconnect = postOnce.state === "reconnect_required";
+  const tikTokPostOnceInactive = postOnce.state === "inactive";
   const tikTokConnected = tikTokDirectConnected || tikTokPostOnceConnected;
-  const tikTokPostOnceOffered = postOnceAvailable && (postOnceEligible || tikTokPostOnceConnected || tikTokPostOnceReconnect);
+  const tikTokPostOnceOffered = postOnceAvailable && postOnceEligible;
   const igReadiness = instagramPublishReadiness(instagram);
   const instagramConnected = igReadiness === "ready";
   const igNotice = instagramConnectionNotice(instagram);
@@ -89,7 +90,8 @@ export default async function ConnectionsPage() {
     igNeedsReconnect || (instagramConnected && igExpiresInDays !== null && igExpiresInDays <= 7),
     tikTokNeedsReconnect, showYouTube && needsAttention(youTube?.status), needsAttention(linkedIn?.status),
   ].filter(Boolean).length;
-  const unread = [instagram, tikTok, ...(showYouTube ? [youTube] : []), linkedIn].filter((account) => account === null).length;
+  const unread = [instagram, tikTok, ...(showYouTube ? [youTube] : []), linkedIn].filter((account) => account === null).length
+    + (postOnce.state === "unreadable" ? 1 : 0);
   const connectedCount = [instagramConnected, tikTokConnected, showYouTube && youTubeConnected, linkedIn?.connected].filter(Boolean).length;
 
   return (
@@ -184,9 +186,12 @@ export default async function ConnectionsPage() {
             ? (tikTokPostOnceReconnect
               ? "Your PostOnce TikTok connection needs attention. Reconnect to keep scheduled videos publishing."
               : "TikTok access stopped working. Reconnect to keep scheduled videos publishing.")
-            : null}
-          action={!tikTok?.configured && !tikTokPostOnceOffered ? null
+            : !tikTokDirectConnected && tikTokPostOnceInactive
+              ? "TikTok publishing through PostOnce is not currently active for this workspace. Scheduled PostOnce videos will not be sent."
+              : null}
+          action={!tikTok?.configured && !tikTokPostOnceOffered && !tikTokPostOnceInactive ? null
             : tikTokConnected ? { href: "/app/tiktok", label: "Manage", primary: false }
+            : !tikTok?.configured && !tikTokPostOnceOffered && tikTokPostOnceInactive ? { href: "/app/tiktok", label: "View queue", primary: false }
             : { href: "/app/tiktok", label: tikTokNeedsReconnect ? "Reconnect TikTok" : "Connect TikTok", primary: true }}
         />
         {showYouTube && <ChannelCard

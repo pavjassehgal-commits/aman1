@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { Btn, Card, Tag } from "@/components/voom/ui/primitives";
-import { POSTONCE_DAILY_LIMIT_SUMMARY } from "@/lib/postonce/failure-copy";
+import { POSTONCE_DAILY_LIMIT_SUMMARY, safeTikTokAuthUrl } from "@/lib/postonce/failure-copy";
 
 /**
  * Connect TikTok THROUGH PostOnce. Renders nothing unless the server reports
@@ -73,8 +73,9 @@ export function PostOnceConnectCard() {
     try {
       const response = await fetch("/api/integrations/postonce/connect", { method: "POST" });
       const value = await response.json().catch(() => ({})) as { authorizationUrl?: string; error?: string };
-      if (!response.ok || !value.authorizationUrl) throw new Error(value.error ?? "PostOnce couldn't start the TikTok connection.");
-      window.location.assign(value.authorizationUrl);
+      const safeUrl = safeTikTokAuthUrl(value.authorizationUrl);
+      if (!response.ok || !safeUrl) throw new Error(value.error ?? "PostOnce couldn't start the TikTok connection.");
+      window.location.assign(safeUrl);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "PostOnce couldn't start the TikTok connection.");
       setBusy(false);

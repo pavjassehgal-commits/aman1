@@ -81,9 +81,10 @@ const FAILURE_MESSAGES: Record<string, string> = {
 
 /** Maps a PostOnce queue failure code (and optional queue status) to safe, plain English. */
 export function postOnceFailureMessage(code: string | null | undefined, status?: string | null): string | null {
+  const st = typeof status === "string" ? status.trim().toLowerCase() : "";
+  if (st === "published") return null;
   const normalized = typeof code === "string" ? code.trim().toLowerCase() : "";
   if (normalized && FAILURE_MESSAGES[normalized]) return FAILURE_MESSAGES[normalized];
-  const st = typeof status === "string" ? status.trim().toLowerCase() : "";
   if (st === "reconnect_required" || st === "permission_required") return FAILURE_MESSAGES.reconnect_required;
   if (st === "send_uncertain") return FAILURE_MESSAGES.send_uncertain;
   if (st === "unresolved") return FAILURE_MESSAGES.unresolved;
@@ -133,17 +134,49 @@ export function tiktokPrivacyLabel(raw: string | null | undefined): string | nul
   }
 }
 
-/** Returns an `https://` TikTok URL only when it parses cleanly onto an official TikTok host. */
+function hasUnsafeUrlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f || code === 0x5c) return true;
+  }
+  return false;
+}
+
+/** Returns an `https://` TikTok post URL only when it parses cleanly onto an official TikTok host. */
 export function safeTikTokPostUrl(raw: string | null | undefined): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 512) return null;
+  // Reject control characters, whitespace and backslashes before URL normalization.
+  if (hasUnsafeUrlChar(trimmed)) return null;
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== "https:") return null;
+    if (parsed.port) return null;
     const host = parsed.hostname.toLowerCase();
     if (!ALLOWED_TIKTOK_HOSTS.has(host)) return null;
     if (parsed.username || parsed.password) return null;
+    const path = parsed.pathname;
+    if (!path || path === "/" || path.startsWith("//")) return null;
+    // Block TikTok's own outbound redirector endpoints (e.g. /link/v2?target=...).
+    const lowerPath = path.toLowerCase();
+    if (lowerPath === "/link" || lowerPath.startsWith("/link/")) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+/** Validates a PostOnce-returned TikTok OAuth authorization URL before browser navigation. */
+export function safeTikTokAuthUrl(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048 || hasUnsafeUrlChar(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" || parsed.port || parsed.username || parsed.password) return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host !== "tiktok.com" && !host.endsWith(".tiktok.com")) return null;
     return parsed.toString();
   } catch {
     return null;

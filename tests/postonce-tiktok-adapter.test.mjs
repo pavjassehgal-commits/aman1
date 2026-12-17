@@ -528,6 +528,7 @@ test("boundary: only reviewed files import PostOnce modules, and no public env v
     "app/api/integrations/tiktok/queue/route.ts": ["config", "failure-copy", "in-flight"],
     "lib/voom/today-schedule.ts": ["config", "in-flight"],
     "components/voom/postonce/PostOnceConnectCard.tsx": ["failure-copy"],
+    "components/voom/content/ContentLibrary.tsx": ["failure-copy"],
     // Single-account pilot: the ONE (unscheduled, CRON_SECRET) route that reaches
     // the worker, only through lib/postonce/pilot's fail-closed gates.
     "app/api/cron/postonce-tiktok-publish/route.ts": ["pilot"],

@@ -102,10 +102,9 @@ export function ModalHost() {
         const dialog = dialogRef.current;
         if (dialog?.querySelector("[data-escape-close='false']")) {
           const closeButton = dialog.querySelector<HTMLButtonElement>("[data-modal-close]:not([disabled])");
-          if (closeButton) {
-            closeButton.click();
-            return;
-          }
+          if (closeButton) closeButton.click();
+          // Never force-close a guarded editor when its close button is disabled or absent (e.g. mid-save/upload).
+          return;
         }
         close();
       }}

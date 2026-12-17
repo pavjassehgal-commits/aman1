@@ -3,6 +3,7 @@
 import { Suspense, useCallback, useEffect, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { useVoomActions, useVoomState } from "@/lib/voom/store";
+import { DEFAULT_TIMEZONE } from "@/lib/voom/timezone";
 import type { InstagramConnectionView } from "@/lib/instagram/types";
 import { useModal } from "@/lib/voom/modal";
 import { Icon } from "@/components/voom/icons";
@@ -37,7 +38,9 @@ export default function InstagramPage() {
 }
 
 function InstagramPageContent() {
-  const { igConnected, brand, timeZone } = useVoomState();
+  const voom = useVoomState();
+  const { igConnected, brand } = voom;
+  const timeZone = voom.timeZone || DEFAULT_TIMEZONE;
   const { goTo } = useVoomActions();
   const { open } = useModal();
   const searchParams = useSearchParams();

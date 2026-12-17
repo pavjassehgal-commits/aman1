@@ -7,7 +7,7 @@ import { isPastInstant } from "./schedule-guard";
 import { MISSED_GRACE_MINUTES } from "./workflow/state";
 import { PLAN_CHANNEL_LABELS } from "./workflow/channels";
 import { isPostOnceTikTokAvailable } from "@/lib/postonce/config";
-import { isMissingRelationError } from "@/lib/postonce/in-flight";
+import { isMissingRelationError, readPostOnceTikTokSummary } from "@/lib/postonce/in-flight";
 
 const CHANNELS = ["instagram", "tiktok", "youtube", "linkedin"] as const;
 type ScheduledJob = {
@@ -88,14 +88,14 @@ export async function loadScheduledPosts(admin: AdminClient, ownerId: string, ti
   const ids = [...new Set(rows.map(job => String(job.draft_id)))];
   // Keep REST IN filters below URL length limits for busy calendars.
   const chunks = Array.from({ length: Math.ceil(ids.length / 100) }, (_, index) => ids.slice(index * 100, (index + 1) * 100));
-  const [drafts, assets, postOnceConn, ...connections] = await Promise.all([
+  const [drafts, assets, postOnceSummary, ...connections] = await Promise.all([
     Promise.all(chunks.map(chunk => admin.from("mara_drafts").select("id,title,content,kind,status,content_version,approved_content_version")
       .eq("owner_user_id", ownerId).in("id", chunk))),
     Promise.all(chunks.map(chunk => admin.from("post_draft_assets").select("draft_id,status,storage_path")
       .eq("owner_user_id", ownerId).in("draft_id", chunk))),
     postOnceJobs.length
-      ? admin.from("postonce_tiktok_connections").select("status").eq("owner_user_id", ownerId).eq("status", "connected")
-      : Promise.resolve({ data: [], error: null }),
+      ? readPostOnceTikTokSummary(admin, ownerId, true)
+      : Promise.resolve({ state: "unavailable" as const }),
     ...CHANNELS.map(channel => {
       const query = channel === "instagram"
         ? admin.from("instagram_connections").select("status,scopes,token_expires_at")
@@ -103,7 +103,7 @@ export async function loadScheduledPosts(admin: AdminClient, ownerId: string, ti
       return query.eq("owner_user_id", ownerId).eq("status", "connected");
     }),
   ]);
-  if (postOnceConn.error && !isMissingRelationError(postOnceConn.error)) throw new Error("today_schedule_read_failed");
+  if (postOnceSummary.state === "unreadable") throw new Error("today_schedule_read_failed");
   if ([...drafts, ...assets, ...connections].some(read => read.error)) throw new Error("today_schedule_read_failed");
   const byDraft = new Map(drafts.flatMap(page => page.data ?? []).map(draft => [String(draft.id), draft]));
   const media = new Set(assets.flatMap(page => page.data ?? []).filter(asset => asset.status === "uploaded"
@@ -115,7 +115,7 @@ export async function loadScheduledPosts(admin: AdminClient, ownerId: string, ti
     const permission = { instagram: "instagram_business_content_publish", tiktok: "video.publish", youtube: "https://www.googleapis.com/auth/youtube.upload", linkedin: "w_member_social" }[channel];
     return scopes.includes(permission) || channel === "youtube" && scopes.includes("youtube.upload");
   })));
-  const postOnceConnected = !postOnceConn.error && (postOnceConn.data ?? []).some((row: { status?: unknown }) => row.status === "connected");
+  const postOnceConnected = postOnceSummary.state === "connected";
   const seen = new Set<string>();
   const items: ScheduledPost[] = [];
   for (const job of rows) {

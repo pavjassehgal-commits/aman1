@@ -180,27 +180,52 @@ export async function postOnceTikTokDraftStates(db: Db, ownerId: string, draftId
 
 export { postOnceFailureMessage, safeTikTokPostUrl } from "./failure-copy";
 
+async function resolveOwnerBusinessId(
+  db: Db,
+  ownerId: string,
+  businessId?: string | null,
+): Promise<{ status: "ok"; id: string } | { status: "missing" } | { status: "error" }> {
+  if (typeof businessId === "string" && businessId) return { status: "ok", id: businessId };
+  try {
+    const { data, error } = await db
+      .from("businesses")
+      .select("id")
+      .eq("owner_user_id", ownerId)
+      .maybeSingle();
+    if (error) return { status: "error" };
+    return typeof data?.id === "string" && data.id ? { status: "ok", id: data.id } : { status: "missing" };
+  } catch {
+    return { status: "error" };
+  }
+}
+
 /**
- * Read-only check for whether a workspace has an active (non-revoked) PostOnce
- * TikTok release row (migrations 0105/0106). Does not import `pilot.ts` or any
- * sending code, and short-circuits before touching the DB when disabled.
+ * Read-only check for whether a specific workspace has an active (non-revoked)
+ * PostOnce TikTok release row (migrations 0105/0106) matching the owner and a
+ * valid daily send limit (1–10). Mirrors `readPostOnceBusinessRelease` in
+ * `pilot.ts` without importing any sending code, and fails closed.
  */
 export async function hasPostOnceTikTokRelease(
   db: Db,
   ownerId: string,
   enabled: boolean,
+  businessId?: string | null,
 ): Promise<boolean> {
   if (!enabled) return false;
   try {
+    const biz = await resolveOwnerBusinessId(db, ownerId, businessId);
+    if (biz.status !== "ok") return false;
     const { data, error } = await db
       .from("postonce_tiktok_business_releases")
-      .select("business_id")
+      .select("business_id,owner_user_id,daily_send_limit,revoked_at")
+      .eq("business_id", biz.id)
       .eq("owner_user_id", ownerId)
       .is("revoked_at", null)
-      .limit(1)
       .maybeSingle();
-    if (error) return false;
-    return Boolean(data);
+    if (error || !data || data.revoked_at !== null) return false;
+    if (String(data.owner_user_id) !== ownerId || String(data.business_id) !== biz.id) return false;
+    const limit = Number(data.daily_send_limit);
+    return Number.isInteger(limit) && limit >= 1 && limit <= 10;
   } catch {
     return false;
   }
@@ -208,34 +233,50 @@ export async function hasPostOnceTikTokRelease(
 
 export type PostOnceConnectionSummary =
   | { state: "unavailable" }
-  | { state: "connected"; username: string | null }
-  | { state: "reconnect_required"; username: string | null }
+  | { state: "connected"; username: string | null; businessId: string }
+  | { state: "reconnect_required"; username: string | null; businessId: string }
+  | { state: "inactive"; username: string | null; businessId: string }
   | { state: "not_connected" }
   | { state: "unreadable" };
 
 /**
- * Sanitized owner-scoped PostOnce TikTok connection summary for Channels, Home
- * and Plan. Returns `unavailable` without touching the DB when PostOnce is off,
- * and never selects credential/account-id columns or claims direct TikTok.
+ * Sanitized owner- and business-scoped PostOnce TikTok connection summary for
+ * Channels, Home, Plan and schedule reads. Returns `unavailable` without
+ * touching the DB when PostOnce is off, cross-checks the active 0105/0106
+ * release (returning `inactive` if a connected row's release is absent or
+ * revoked), and never selects credential/account-id columns.
  */
 export async function readPostOnceTikTokSummary(
   db: Db,
   ownerId: string,
   enabled: boolean,
+  businessId?: string | null,
 ): Promise<PostOnceConnectionSummary> {
   if (!enabled) return { state: "unavailable" };
   try {
-    const { data, error } = await db
-      .from("postonce_tiktok_connections")
-      .select("status,username")
-      .eq("owner_user_id", ownerId)
-      .maybeSingle();
+    const biz = await resolveOwnerBusinessId(db, ownerId, businessId);
+    if (biz.status === "error") return { state: "unreadable" };
+    if (biz.status === "missing") return { state: "unavailable" };
+    const [connResult, released] = await Promise.all([
+      db
+        .from("postonce_tiktok_connections")
+        .select("business_id,status,username")
+        .eq("owner_user_id", ownerId)
+        .maybeSingle(),
+      hasPostOnceTikTokRelease(db, ownerId, true, biz.id),
+    ]);
+    const { data, error } = connResult;
     if (error) return isMissingRelationError(error) ? { state: "not_connected" } : { state: "unreadable" };
     if (!data) return { state: "not_connected" };
+    if (typeof data.business_id === "string" && data.business_id !== biz.id) return { state: "not_connected" };
     const status = typeof data.status === "string" ? data.status : "";
     const username = typeof data.username === "string" && data.username.trim() ? data.username.trim().replace(/^@+/, "") : null;
-    if (status === "connected") return { state: "connected", username };
-    if (status === "reconnect_required") return { state: "reconnect_required", username };
+    if (status === "connected") {
+      return released ? { state: "connected", username, businessId: biz.id } : { state: "inactive", username, businessId: biz.id };
+    }
+    if (status === "reconnect_required") {
+      return released ? { state: "reconnect_required", username, businessId: biz.id } : { state: "inactive", username, businessId: biz.id };
+    }
     return { state: "not_connected" };
   } catch {
     return { state: "unreadable" };

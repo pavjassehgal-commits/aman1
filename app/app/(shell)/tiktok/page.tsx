@@ -5,6 +5,7 @@ import { Suspense, useCallback, useEffect, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { useModal } from "@/lib/voom/modal";
 import { useVoomState } from "@/lib/voom/store";
+import { DEFAULT_TIMEZONE } from "@/lib/voom/timezone";
 import { Icon } from "@/components/voom/icons";
 import { PageHead } from "@/components/voom/shell/AppShell";
 import { TikTokConnectModal } from "@/components/voom/modals/TikTokConnectModal";
@@ -97,7 +98,8 @@ export default function TikTokPage() {
 
 function TikTokPageContent() {
   const { open } = useModal();
-  const { timeZone } = useVoomState();
+  const voom = useVoomState() as { timeZone?: string } | undefined;
+  const timeZone = voom?.timeZone || DEFAULT_TIMEZONE;
   const searchParams = useSearchParams();
   const [connection, setConnection] = useState<TikTokConnectionView | null>(null);
   const [queue, setQueue] = useState<QueueItem[] | null>(null);

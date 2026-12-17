@@ -20,7 +20,7 @@ import { EmailIdentityCard } from "@/components/voom/modals/EmailIdentityCard";
 import { BillingModes } from "@/components/voom/settings/BillingModes";
 import { cx } from "@/lib/voom/cx";
 import { logout as logoutAction } from "@/app/app/actions";
-import { signOutAcrossTabs } from "@/lib/voom/account-boundary";
+import { navigateAcrossAccountBoundary, signOutAcrossTabs } from "@/lib/voom/account-boundary";
 import { workflowCountStore } from "@/lib/voom/workflow-counts";
 import { HAPTICS_STORAGE_KEY, MOTION_STORAGE_KEY, applyMotionPreference, beginHapticGesture, haptic, hapticsSupported } from "@/lib/voom/haptics";
 
@@ -164,7 +164,7 @@ export default function SettingsPage() {
     try {
       await signOutAcrossTabs(logoutAction, ownerId ?? "", (href) => {
         workflowCountStore.setOwner(null);
-        window.location.assign(href);
+        navigateAcrossAccountBoundary(href);
       });
     } catch {
       setSigningOut(false);

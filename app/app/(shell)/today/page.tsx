@@ -36,7 +36,7 @@ export default async function TodayPage() {
   // is shared with the coordinator; awaiting it here fails exactly as this
   // page's own load did if the read is unavailable.
   const [performance, channels, scheduledItems, teachMara, profile] = await Promise.all([
-    data.performance, readChannels(data.user.id),
+    data.performance, readChannels(data.user.id, data.business.id),
     loadTodayScheduledItems(createAdminClient(), data.user.id, data.snapshot.today, data.snapshot.timeZone),
     readTeachMara(data.user.id),
     getProfileRecord().catch(() => null),
@@ -84,11 +84,11 @@ async function readTeachMara(userId: string): Promise<TeachMaraChecklist | null>
 }
 
 /** Real connection state, read alongside PostOnce TikTok status (without mutating direct readiness). */
-async function readChannels(userId: string): Promise<TodayChannel[]> {
+async function readChannels(userId: string, businessId?: string): Promise<TodayChannel[]> {
   const admin = createAdminClient();
   const [readiness, postOnce] = await Promise.all([
     readSocialChannelReadiness(admin, userId),
-    readPostOnceTikTokSummary(admin, userId, isPostOnceTikTokAvailable()),
+    readPostOnceTikTokSummary(admin, userId, isPostOnceTikTokAvailable(), businessId),
   ]);
   const social = SOCIAL_CHANNEL_READINESS_ORDER.map((id): TodayChannel => {
     const entry = readiness.find((row) => row.channel === id);

@@ -1,6 +1,6 @@
 import { isPostOnceTikTokAvailable } from "@/lib/postonce/config";
 import { postOnceFailureMessage, safeTikTokPostUrl } from "@/lib/postonce/failure-copy";
-import { isMissingRelationError, postOnceDraftLock } from "@/lib/postonce/in-flight";
+import { hasPostOnceTikTokRelease, isMissingRelationError, postOnceDraftLock } from "@/lib/postonce/in-flight";
 import { listTikTokPublishQueue } from "@/lib/tiktok/publish-queue";
 import { TIKTOK_PUBLISH_STATE_LABELS, tiktokPublishStatusTone, type TikTokPublishState } from "@/lib/tiktok/publishing";
 import { getCurrentUser } from "@/lib/voom/server-data";
@@ -65,9 +65,10 @@ export async function GET() {
   if (!user) return Response.json({ error: "Please log in again." }, { status: 401 });
   try {
     const admin = createAdminClient();
-    const [directRows, postOnceRows] = await Promise.all([
+    const postOnceEnabled = isPostOnceTikTokAvailable();
+    const [directRows, postOnceRows, postOnceReleased] = await Promise.all([
       listTikTokPublishQueue(admin, user.id, 100),
-      isPostOnceTikTokAvailable() ? (async () => {
+      postOnceEnabled ? (async () => {
         const { data, error } = await admin.from("postonce_tiktok_publish_queue")
           .select("id,draft_id,title,status,first_sent_at,scheduled_at,privacy_level,postonce_target_status,postonce_raw_status,platform_post_ref,platform_post_url,failure_code,published_at,attempts,updated_at")
           .eq("owner_user_id", user.id)
@@ -79,6 +80,7 @@ export async function GET() {
         }
         return (data ?? []) as PostOnceQueueRow[];
       })() : Promise.resolve([] as PostOnceQueueRow[]),
+      hasPostOnceTikTokRelease(admin, user.id, postOnceEnabled),
     ]);
 
     const directItems = directRows.map((row) => ({
@@ -120,7 +122,9 @@ export async function GET() {
         platformPostUrl: safeTikTokPostUrl(row.platform_post_url ?? null),
         providerNote: displayStatus === "send_uncertain" || displayStatus === "unresolved"
           ? "Check your TikTok profile before posting this video again so it is not duplicated."
-          : null,
+          : displayStatus === "scheduled" && !postOnceReleased
+            ? "TikTok publishing through PostOnce is not currently active for this workspace, so this video will not be sent automatically."
+            : null,
         failureCode: row.failure_code ?? null,
         failureMessage,
         publishedAt: row.published_at ?? null,

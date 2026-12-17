@@ -95,6 +95,7 @@ export function PostEditorModal({ postId, onChanged, changePort = UNAVAILABLE_CH
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const imageIdemRef = useRef<{ sig: string; key: string } | null>(null);
   const videoIdemRef = useRef<{ sig: string; key: string } | null>(null);
+  const genInFlightRef = useRef(false);
 
   function idempotencyKeyFor(ref: { current: { sig: string; key: string } | null }, sig: string): string {
     if (ref.current?.sig === sig) return ref.current.key;
@@ -170,7 +171,8 @@ export function PostEditorModal({ postId, onChanged, changePort = UNAVAILABLE_CH
   }, [postId, versionKey]);
 
   async function startVideoJob() {
-    if (!post || busy !== null || videoJobActive) return;
+    if (!post || busy !== null || videoJobActive || genInFlightRef.current) return;
+    genInFlightRef.current = true;
     const sig = `${postId}|video|${post.kind}|${mediaBrief.trim()}`;
     const idempotencyKey = idempotencyKeyFor(videoIdemRef, sig);
     setVideoJob({ preparing: true, generation: null });
@@ -189,10 +191,13 @@ export function PostEditorModal({ postId, onChanged, changePort = UNAVAILABLE_CH
         code?: string;
         creditsNeeded?: number;
         message?: string;
+        idempotencyReset?: boolean;
       };
       if (!response.ok || !body.generation) {
-        // Keep the same idempotency key on network/5xx errors so retrying doesn't double-charge; reset on terminal 4xx.
-        if (response.status >= 400 && response.status < 500) videoIdemRef.current = null;
+        // Keep the same idempotency key on network/5xx/408/409 so retrying doesn't double-charge; reset on terminal 4xx or explicit refunded failure.
+        if ((response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 409) || body.idempotencyReset) {
+          videoIdemRef.current = null;
+        }
         // Handle 402 insufficient credits with specific message
         if (response.status === 402) {
           throw new Error(body.error ?? `You need ${body.creditsNeeded ?? CREDIT_COSTS.video} credits.`);
@@ -208,6 +213,8 @@ export function PostEditorModal({ postId, onChanged, changePort = UNAVAILABLE_CH
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Voom couldn't start that video safely.");
       setVideoJob(null);
+    } finally {
+      genInFlightRef.current = false;
     }
   }
 
@@ -216,7 +223,8 @@ export function PostEditorModal({ postId, onChanged, changePort = UNAVAILABLE_CH
   );
 
   async function generateImage() {
-    if (!post || busy !== null || videoJobActive) return;
+    if (!post || busy !== null || videoJobActive || genInFlightRef.current) return;
+    genInFlightRef.current = true;
     const sig = `${postId}|image|${post.kind}|${mediaBrief.trim()}`;
     const idempotencyKey = idempotencyKeyFor(imageIdemRef, sig);
     setBusy("mara");
@@ -234,9 +242,12 @@ export function PostEditorModal({ postId, onChanged, changePort = UNAVAILABLE_CH
         code?: string;
         creditsNeeded?: number;
         message?: string;
+        idempotencyReset?: boolean;
       };
       if (!response.ok) {
-        if (response.status >= 400 && response.status < 500) imageIdemRef.current = null;
+        if ((response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 409) || body.idempotencyReset || (response.status === 503 && Boolean(body.post))) {
+          imageIdemRef.current = null;
+        }
         if (response.status === 402) {
           throw new Error(body.error ?? `You need ${body.creditsNeeded ?? CREDIT_COSTS.image} credits.`);
         }
@@ -250,6 +261,7 @@ export function PostEditorModal({ postId, onChanged, changePort = UNAVAILABLE_CH
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "MARA couldn't create that visual.");
     } finally {
+      genInFlightRef.current = false;
       setBusy(null);
     }
   }
@@ -264,8 +276,8 @@ export function PostEditorModal({ postId, onChanged, changePort = UNAVAILABLE_CH
       const body = (await response.json().catch(() => ({}))) as { deleted?: boolean; error?: string };
       if (!response.ok || !body.deleted) throw new Error(body.error ?? "Voom couldn't delete that post. Please retry.");
       onChanged?.();
-      window.dispatchEvent(new Event("voom:data-changed"));
       close();
+      window.dispatchEvent(new Event("voom:data-changed"));
     } catch (reason) {
       setConfirmDelete(false);
       setError(reason instanceof Error ? reason.message : "Voom couldn't delete that post. Please retry.");
@@ -290,6 +302,7 @@ export function PostEditorModal({ postId, onChanged, changePort = UNAVAILABLE_CH
         // the text or schedule the owner is still editing.
         if (action === "format") setFormat(body.post.format);
         if (action === "save" || action === "approve") {
+          setConfirmDiscard(false);
           setConcept(body.post.concept);
           setCaption(body.post.caption);
           setCta(body.post.cta);
@@ -495,7 +508,7 @@ export function PostEditorModal({ postId, onChanged, changePort = UNAVAILABLE_CH
   }, [isDirty]);
 
   function requestClose() {
-    if (busy !== null) return;
+    if (busy !== null || videoJob?.preparing) return;
     if (isDirty) {
       setConfirmDiscard(true);
       return;

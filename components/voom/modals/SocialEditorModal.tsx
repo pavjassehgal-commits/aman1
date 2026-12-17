@@ -80,6 +80,7 @@ export function SocialEditorModal({ draftId, onChanged }: { draftId: string; onC
       const body = (await response.json().catch(() => ({}))) as { draft?: SocialDraft; error?: string };
       if (!response.ok || !body.draft) throw new Error(body.error ?? "Voom couldn't load that content.");
       setDraft(body.draft);
+      setConfirmDiscard(false);
       setTitle(body.draft.title);
       setCaption(body.draft.caption);
       setDescription(body.draft.description ?? "");
@@ -128,6 +129,7 @@ export function SocialEditorModal({ draftId, onChanged }: { draftId: string; onC
       const body = (await response.json().catch(() => ({}))) as { draft?: SocialDraft; error?: string };
       if (!response.ok || !body.draft) throw new Error(body.error ?? "Voom couldn't save that content.");
       setDraft(body.draft);
+      setConfirmDiscard(false);
       setMadeForKids(body.draft.madeForKids === null || body.draft.madeForKids === undefined ? "" : String(body.draft.madeForKids));
       setPrivacy(body.draft.privacy ?? "");
       onChanged?.();
@@ -232,7 +234,13 @@ export function SocialEditorModal({ draftId, onChanged }: { draftId: string; onC
 
   const isYouTubeVideo = draft.kind === "youtube_video";
   const effectiveState = draft.publishState ?? draft.queueStatus ?? "";
-  const locked = effectiveState === "published" || effectiveState === "submitting" || effectiveState === "posting" || effectiveState === "uploading" || effectiveState === "provider_processing";
+  const locked = effectiveState === "published"
+    || effectiveState === "submitting"
+    || effectiveState === "posting"
+    || effectiveState === "uploading"
+    || effectiveState === "provider_processing"
+    || effectiveState === "send_uncertain"
+    || effectiveState === "unresolved";
 
   if (posting && draft.channel === "tiktok") {
     return (
@@ -420,7 +428,7 @@ export function SocialEditorModal({ draftId, onChanged }: { draftId: string; onC
                 {draft.tiktokPost ? "Review TikTok post" : "Post to TikTok…"}
               </Btn>
             : draft.status !== "approved"
-              ? <Btn variant="primary" disabled={busy || uploading} onClick={() => void save("approved")}>{primaryApproveLabel({ dirty })}</Btn>
+              ? <Btn variant="primary" disabled={busy || uploading || locked} onClick={() => void save("approved")}>{primaryApproveLabel({ dirty })}</Btn>
               : null}
         </div>
       </ModalFoot>

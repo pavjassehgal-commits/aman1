@@ -25,8 +25,8 @@ import { VoomLogo } from "./VoomLogo";
  * - Responsive: an overlay drawer below `md`, sticky card from `md` up.
  */
 export function Sidebar({ discovery = NO_DISCOVERY_USAGE }: { discovery?: DiscoveryUsage } = {}) {
-  const { sideOpen, plan, automationMode, displayName, email, ownerId } = useVoomState();
-  const { brand } = useVoomState();
+  const { sideOpen, plan, automationMode, displayName, email } = useVoomState();
+  const { brand, ownerId } = useVoomState();
   const { goTo, toggleSidebar } = useVoomActions();
   const pathname = usePathname();
   const active = primaryNavId(pathname);
@@ -255,9 +255,10 @@ async function readPostOnceConnected(): Promise<boolean> {
 }
 
 function refreshChannels() {
-  if (channelInFlight) return;
+  if (channelInFlight || !channelOwner) return;
   const targetOwner = channelOwner;
-  channelInFlight = (async () => {
+  let run: Promise<void> | null = null;
+  run = (async () => {
     const [instagram, tiktok, youtube, linkedin, postOnceTikTok] = await Promise.all([
       readStatus("/api/integrations/instagram/status"),
       readStatus("/api/integrations/tiktok/status", "video.publish"),
@@ -273,8 +274,9 @@ function refreshChannels() {
       };
       channelListeners.forEach((listener) => listener());
     }
-    channelInFlight = null;
+    if (channelInFlight === run) channelInFlight = null;
   })();
+  channelInFlight = run;
 }
 
 function subscribeChannels(listener: () => void) {
@@ -283,7 +285,7 @@ function subscribeChannels(listener: () => void) {
     window.addEventListener("voom:instagram-changed", refreshChannels);
     window.addEventListener("voom:data-changed", refreshChannels);
   }
-  if (!channelStatuses) refreshChannels();
+  if (channelOwner && !channelStatuses) refreshChannels();
   return () => {
     channelListeners.delete(listener);
     if (channelListeners.size === 0) {

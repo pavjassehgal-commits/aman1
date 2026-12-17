@@ -46,6 +46,7 @@ const FILTERS = ["All", "Scheduled", "Publishing", "Published", "Needs attention
 export function PublishingQueue() {
   const voom = useVoomState() as { timeZone?: string } | undefined;
   const timeZone = voom?.timeZone || DEFAULT_TIMEZONE;
+  const formatDateTime = (value: string) => formatDateTimeInZone(value, timeZone);
   const [state, setState] = useState<QueueResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -159,7 +160,7 @@ export function PublishingQueue() {
                   <span className="truncate text-sm font-semibold">{item.title}</span>
                 </div>
                 <p className="text-xs text-text-3">
-                  {item.account} · {formatDateTime(item.scheduledAt, timeZone)}
+                  {item.account} · {formatDateTime(item.scheduledAt)}
                   {item.autoPublish && !pastDue && item.status === "scheduled" ? " · Scheduled to publish" : ""}
                 </p>
                 {pastDue && item.status === "waiting_for_media" && (
@@ -175,7 +176,7 @@ export function PublishingQueue() {
                   <p className="mt-0.5 text-xs text-red">{item.failureReason}{item.attempts ? ` (attempt ${item.attempts})` : ""}</p>
                 ) : null}
                 {item.status === "published" && item.publishedAt ? (
-                  <p className="mt-0.5 text-xs text-text-3">Published to Instagram on {formatDateTime(item.publishedAt, timeZone)}</p>
+                  <p className="mt-0.5 text-xs text-text-3">Published to Instagram on {formatDateTime(item.publishedAt)}</p>
                 ) : null}
               </div>
               <Tag tone={pastDue ? "t-amber" : toneClass(item.tone)}>{item.status === "permission_required" ? "Needs attention" : item.statusLabel}</Tag>
@@ -192,7 +193,7 @@ function toneClass(tone: PublishingQueueItem["tone"]) {
   return tone === "green" ? "t-green" : tone === "amber" ? "t-amber" : tone === "red" ? "t-red" : "t-grey";
 }
 
-function formatDateTime(value: string, timeZone: string) {
+function formatDateTimeInZone(value: string, timeZone: string) {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return "—";
   try {
