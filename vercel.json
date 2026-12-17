@@ -33,7 +33,8 @@
       "integration/postonce-publishing-off": false,
       "feature/postonce-pilot-safeguards": false,
       "release/postonce-customer-activation": false,
-      "development/phase-4-customer-experience": false
+      "development/phase-4-customer-experience": false,
+      "arena/cbb8dcee-voom-real": false
     }
   },
   "crons": [
