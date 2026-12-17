@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Btn, Field, Input, Textarea } from "@/components/voom/ui/primitives";
 import { ModalBody, ModalFoot } from "@/components/voom/ui/Modal";
 import {
@@ -114,6 +114,8 @@ export function TikTokPostSheet({
   // post through PostOnce; nothing ever selects PostOnce on its own.
   const [provider, setProvider] = useState<Provider>("direct");
   const [postOnceAccount, setPostOnceAccount] = useState<string | null>(null);
+  const [loadStatus, setLoadStatus] = useState<number | null>(null);
+  const loadSeqRef = useRef(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -135,17 +137,24 @@ export function TikTokPostSheet({
     if (next === provider) return;
     setData(null);
     setLoadError("");
+    setLoadStatus(null);
     setConfirmed(false);
     setProvider(next);
   };
 
   const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setLoadError("");
+    setLoadStatus(null);
     try {
       const query = provider === "postonce" ? "?provider=postonce" : "";
       const response = await fetch(`/api/social-drafts/${draftId}/tiktok-post${query}`, { cache: "no-store" });
-      const body = await response.json() as SheetData & { error?: string };
-      if (!response.ok) throw new Error(body.error ?? "Voom couldn't prepare this TikTok post.");
+      const body = (await response.json().catch(() => ({}))) as SheetData & { error?: string };
+      if (seq !== loadSeqRef.current) return;
+      if (!response.ok) {
+        setLoadStatus(response.status);
+        throw new Error(body.error ?? "Voom couldn't prepare this TikTok post.");
+      }
       setData(body);
       setDuration(null);
       setPreviewState(body.video?.previewUrl ? "loading" : "error");
@@ -158,6 +167,7 @@ export function TikTokPostSheet({
       setWhen(scheduled ? "schedule" : "now");
       setSchedule(scheduled);
     } catch (reason) {
+      if (seq !== loadSeqRef.current) return;
       setLoadError(reason instanceof Error ? reason.message : "Voom couldn't prepare this TikTok post.");
     }
   }, [draftId, timeZone, provider]);
@@ -253,7 +263,14 @@ export function TikTokPostSheet({
         <ModalBody>
           {providerSwitch}
           {loadError
-            ? <div role="alert" className="rounded-xl border border-red/35 bg-red/10 px-3.5 py-2.5 text-sm text-red">{loadError}</div>
+            ? <div role="alert" className="rounded-xl border border-red/35 bg-red/10 px-3.5 py-2.5 text-sm text-red">
+                <p>{loadError}</p>
+                {provider === "direct" && postOnceAccount && loadStatus !== null && loadStatus >= 500 && (
+                  <p className="mt-2 text-xs text-text-2">
+                    Your TikTok account ({postOnceAccount}) is connected through PostOnce. Select <b>PostOnce</b> above if you want to post with it instead — Voom won&apos;t switch automatically.
+                  </p>
+                )}
+              </div>
             : <p className="text-sm text-text-3">Checking your TikTok account…</p>}
         </ModalBody>
         <ModalFoot className="justify-between">
