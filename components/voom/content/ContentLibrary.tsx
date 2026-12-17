@@ -45,16 +45,33 @@ export function ContentLibrary({ items, limited, unavailable, performance, initi
   const router = useRouter();
   const { open } = useModal();
   const [tab, setTab] = useState<Tab>(initialTab);
+  const [prevInitialTab, setPrevInitialTab] = useState<Tab>(initialTab);
   const [channel, setChannel] = useState<"all" | ContentItem["channel"]>("all");
   const [period, setPeriod] = useState<ContentPeriod>("all");
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState<"newest" | "oldest">("newest");
   const [view, setView] = useState<"grid" | "list">("grid");
   const [shown, setShown] = useState(PAGE_SIZE);
+  const [now] = useState(() => new Date());
+
+  // Sync tab when navigating to a new ?tab= URL without an effect-triggered cascading render.
+  if (initialTab !== prevInitialTab) {
+    setPrevInitialTab(initialTab);
+    setTab(initialTab);
+    setShown(PAGE_SIZE);
+  }
 
   const counts = useMemo(() => items.reduce((acc, item) => ({ ...acc, [item.bucket]: (acc[item.bucket] ?? 0) + 1 }), {} as Record<ContentBucket, number>), [items]);
-  const visible = useMemo(() => filterContent(items, { tab, channel, period, query, sort, now: new Date(), timeZone }), [items, tab, channel, period, query, sort, timeZone]);
+  const visible = useMemo(() => filterContent(items, { tab, channel, period, query, sort, now, timeZone }), [items, tab, channel, period, query, sort, now, timeZone]);
   const tabs = CONTENT_TABS.filter((entry) => entry.id !== "attention" || (counts.attention ?? 0) > 0);
+  const attentionCount = (counts.attention ?? 0) + (counts.rejected ?? 0);
+
+  function clearFilters() {
+    setChannel("all");
+    setPeriod("all");
+    setQuery("");
+    setShown(PAGE_SIZE);
+  }
 
   function selectTab(next: Tab) {
     setTab(next);
@@ -83,12 +100,13 @@ export function ContentLibrary({ items, limited, unavailable, performance, initi
         </>}
       />
 
-      <div className="mb-5 grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
+      <div className={cx("mb-5 grid grid-cols-2 gap-3 sm:gap-4", attentionCount > 0 ? "xl:grid-cols-5" : "xl:grid-cols-4")}>
         {/* When the library couldn't be read, its counts are unknown — never a false 0. */}
         <StatCard icon="file" value={unavailable ? "—" : items.length} label="Total content" tone="brand" />
         <StatCard icon="cal" value={unavailable ? "—" : counts.scheduled ?? 0} label="Scheduled" tone="blue" />
         <StatCard icon="send" value={unavailable ? "—" : counts.published ?? 0} label="Published" tone="green" />
         <StatCard icon="clock" value={unavailable ? "—" : counts.drafts ?? 0} label="Drafts" tone="coral" />
+        {attentionCount > 0 && <StatCard icon="warn" value={unavailable ? "—" : attentionCount} label="Needs attention" tone="coral" />}
       </div>
 
       <section className="voom-card min-w-0 overflow-hidden" aria-label="Content library">
@@ -150,9 +168,9 @@ export function ContentLibrary({ items, limited, unavailable, performance, initi
 
         <div className="px-4 pb-5 sm:px-6">
           {unavailable ? (
-            <EmptyPanel icon="warn" title="Content couldn’t load">Voom couldn’t read your content right now. Refresh to try again — nothing has been changed.</EmptyPanel>
+            <EmptyPanel icon="warn" title="Content couldn’t load" actions={<button type="button" className={BTN.quiet} onClick={() => router.refresh()}>Try again</button>}>Voom couldn’t read your content right now. Retry to reload — nothing has been changed.</EmptyPanel>
           ) : visible.length === 0 ? (
-            <TabEmpty tab={tab} filtered={items.length > 0 && (channel !== "all" || period !== "all" || Boolean(query))} onTab={selectTab} />
+            <TabEmpty tab={tab} filtered={items.length > 0 && (channel !== "all" || period !== "all" || Boolean(query))} onTab={selectTab} onClear={clearFilters} />
           ) : view === "grid" ? (
             <ul className="grid grid-cols-[minmax(0,1fr)] gap-4 sm:grid-cols-2 xl:grid-cols-4">
               {visible.slice(0, shown).map((item) => <li key={item.id} className="min-w-0"><ContentCard item={item} timeZone={timeZone} onEdit={() => edit(item)} /></li>)}
@@ -288,9 +306,15 @@ function ItemMenu({ item, onEdit }: { item: ContentItem; onEdit: () => void }) {
         <Icon name="dots" size={16} />
       </button>
       {open && (
-        <div role="menu" className="absolute bottom-10 right-0 z-30 w-44 rounded-[14px] border border-line bg-surface p-1.5 shadow-[var(--shadow-lg)]">
+        <div role="menu" className="absolute bottom-10 right-0 z-30 w-48 rounded-[14px] border border-line bg-surface p-1.5 shadow-[var(--shadow-lg)]">
           <Link role="menuitem" href={`/app/content/${item.id}`} className="flex items-center gap-2 rounded-[10px] px-3 py-2 text-[13.5px] text-text hover:bg-surface-3"><Icon name="eye" size={14} /> Open details</Link>
           <button role="menuitem" type="button" onClick={() => { setOpen(false); onEdit(); }} className="flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-[13.5px] text-text hover:bg-surface-3"><Icon name="pencil" size={14} /> Edit</button>
+          {item.bucket === "published" && (item.channel === "instagram" || item.channel === "youtube") && (
+            <Link role="menuitem" href="/app/results" className="flex items-center gap-2 rounded-[10px] px-3 py-2 text-[13.5px] text-text hover:bg-surface-3"><Icon name="bars" size={14} /> View results</Link>
+          )}
+          {item.bucket === "published" && item.platformPostUrl && (
+            <a role="menuitem" href={item.platformPostUrl} target="_blank" rel="noopener noreferrer" className="flex items-center gap-2 rounded-[10px] px-3 py-2 text-[13.5px] text-text hover:bg-surface-3"><Icon name="arrow" size={14} /> View on TikTok</a>
+          )}
         </div>
       )}
     </div>
@@ -299,7 +323,7 @@ function ItemMenu({ item, onEdit }: { item: ContentItem; onEdit: () => void }) {
 
 function ContentTable({ items, timeZone, onEdit }: { items: ContentItem[]; timeZone: string; onEdit: (item: ContentItem) => void }) {
   return (
-    <div className="overflow-x-auto">
+    <div className="overflow-x-auto pb-28 -mb-28">
       <table className="w-full min-w-[720px] text-left text-[14px]">
         <thead className="text-[11.5px] uppercase tracking-[0.12em] text-text-3">
           <tr className="border-b border-line">
@@ -334,8 +358,8 @@ function ContentTable({ items, timeZone, onEdit }: { items: ContentItem[]; timeZ
   );
 }
 
-function TabEmpty({ tab, filtered, onTab }: { tab: Tab; filtered: boolean; onTab: (tab: Tab) => void }) {
-  if (filtered) return <EmptyPanel icon="filter" title="No content matches these filters">Change the channel, date or search to see more.</EmptyPanel>;
+function TabEmpty({ tab, filtered, onTab, onClear }: { tab: Tab; filtered: boolean; onTab: (tab: Tab) => void; onClear: () => void }) {
+  if (filtered) return <EmptyPanel icon="filter" title="No content matches these filters" actions={<button type="button" className={BTN.quiet} onClick={onClear}>Clear filters</button>}>Change the channel, date or search to see more.</EmptyPanel>;
   if (tab === "published") return <EmptyPanel icon="send" title="Nothing published yet" actions={<button type="button" className={BTN.quiet} onClick={() => onTab("scheduled")}>View scheduled</button>}>Posts appear here once the platform confirms they went live.</EmptyPanel>;
   if (tab === "scheduled") return <EmptyPanel icon="cal" title="Nothing scheduled" actions={<button type="button" className={BTN.quiet} onClick={() => onTab("drafts")}>Go to drafts</button>}>Approve a draft with a date and time and it shows up here.</EmptyPanel>;
   if (tab === "drafts") return <EmptyPanel icon="file" title="No drafts" actions={<Link href="/app/studio" className={BTN.primary}>Create content</Link>}>Drafts you or MARA create appear here until they’re scheduled.</EmptyPanel>;

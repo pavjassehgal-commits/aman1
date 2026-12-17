@@ -8,6 +8,7 @@ import { loadPerformanceReport } from "@/lib/performance/data";
 import { getPostDraft } from "@/lib/post/server-data";
 import { readPostOnceTikTokConnectionForNotice } from "@/lib/postonce/connect";
 import { postOnceTikTokNoticeText, tikTokConnectionNotice } from "@/lib/postonce/connection-notice";
+import { safeTikTokPostUrl } from "@/lib/postonce/failure-copy";
 import { readSocialChannelReadiness } from "@/lib/social/readiness";
 import { getSocialDraft } from "@/lib/social/server-drafts";
 import { fromPost, fromSocial, loadLibraryTimeZone, loadLinkedInDetail, readDraftKind, type ContentItem } from "@/lib/voom/content-library";
@@ -88,9 +89,17 @@ export default async function ContentDetailPage({ params }: { params: Promise<{ 
   if (queue?.status === "published" && queue.published_at) history.push({ title: "Published", detail: `Confirmed by Instagram · ${formatWhen(queue.published_at)}`, tone: "bg-[var(--green-dot)]" });
   if (queue?.status === "failed") history.push({ title: "Publishing failed", detail: queue.failure_message ?? "The provider attempt failed.", tone: "bg-[var(--red)]" });
   if (queue && queue.attempts > 0 && queue.last_attempt_at) history.push({ title: `Publish attempt${queue.attempts === 1 ? "" : "s"}: ${queue.attempts}`, detail: `Last attempt · ${formatWhen(queue.last_attempt_at)}`, tone: "bg-text-3" });
+  if (social?.queueStatus === "published") {
+    history.push({ title: "Published", detail: `Confirmed by ${CHANNEL_NAME[item.channel]}${social.providerRef ? ` · Ref ${social.providerRef}` : ""}`, tone: "bg-[var(--green-dot)]" });
+  } else if (social?.queueStatus && ["failed", "reconnect_required", "permission_required", "send_uncertain", "unresolved"].includes(social.queueStatus)) {
+    history.push({ title: item.stateLabel, detail: social.queueFailureMessage ?? "Check the connection and draft status before retrying.", tone: social.queueStatus === "send_uncertain" || social.queueStatus === "unresolved" ? "bg-[var(--amber)]" : "bg-[var(--red)]" });
+  } else if (social?.queueStatus && ["posting", "uploading", "provider_processing"].includes(social.queueStatus)) {
+    history.push({ title: item.stateLabel, detail: `${CHANNEL_NAME[item.channel]} is handling this video.`, tone: "bg-[var(--amber)]" });
+  }
   if (item.scheduledAt) history.push({ title: `Scheduled for ${formatWhen(item.scheduledAt)}`, detail: item.stateLabel, tone: "bg-[var(--blue)]" });
   history.push({ title: "Last edited", detail: formatWhen(item.updatedAt), tone: "bg-[var(--brand)]" });
   history.push({ title: item.origin === "mara" ? "Draft created with MARA" : "Draft created", detail: formatWhen(item.createdAt), tone: "bg-[var(--brand)]" });
+  const livePostUrl = safeTikTokPostUrl(social?.platformPostUrl ?? item.platformPostUrl);
 
   return (
     <div className="min-w-0">
@@ -111,8 +120,30 @@ export default async function ContentDetailPage({ params }: { params: Promise<{ 
             <span>· {item.typeLabel}</span>
           </div>
         </div>
-        <ContentDetailActions id={item.id} editor={item.editor} canReschedule={item.bucket !== "published"} />
+        <div className="flex flex-wrap items-center gap-2">
+          {item.bucket === "published" && livePostUrl && (
+            <a href={livePostUrl} target="_blank" rel="noopener noreferrer" className="inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-[12px] border border-line bg-surface px-4 text-[14px] font-semibold text-text hover:bg-surface-2">
+              View on TikTok <Icon name="arrow" size={14} />
+            </a>
+          )}
+          {item.bucket === "published" && (item.channel === "instagram" || item.channel === "youtube") && (
+            <Link href="/app/results" className="inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-[12px] border border-line bg-surface px-4 text-[14px] font-semibold text-text hover:bg-surface-2">
+              <Icon name="bars" size={14} /> View in Results
+            </Link>
+          )}
+          <ContentDetailActions id={item.id} editor={item.editor} canReschedule={item.bucket !== "published"} />
+        </div>
       </header>
+
+      {item.failureMessage && (
+        <div role="alert" className="mb-5 flex min-w-0 items-start gap-3 rounded-[18px] border border-red/35 bg-red/10 px-5 py-4 text-[14px] text-red">
+          <Icon name="warn" size={18} className="mt-0.5 shrink-0" />
+          <span className="min-w-0">
+            <b className="font-semibold">Publishing note: </b>
+            {item.failureMessage}
+          </span>
+        </div>
+      )}
 
       {viaPostOnce && (
         <div role="status" className="mb-5 flex min-w-0 items-start gap-3 rounded-[18px] border border-line bg-surface-2 px-5 py-4 text-[14.5px] text-text">
