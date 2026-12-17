@@ -104,34 +104,140 @@ export async function countPostOnceMediaHolds(db: Db, ownerId: string, storagePa
   }
 }
 
+/** Display state plus sanitized, non-secret execution metadata for a draft's winning PostOnce row. */
+export interface PostOnceDraftDetail {
+  status: string;
+  rawStatus: string;
+  failureCode: string | null;
+  platformPostRef: string | null;
+  platformPostUrl: string | null;
+  targetStatus: string | null;
+  scheduledAt: string | null;
+  publishedAt: string | null;
+}
+
+function isUndefinedColumnError(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === "42703";
+}
+
 /** Display state is broader than an editing lock. Only the current content
  * version supplies unsent/terminal states; any provider-owned row still wins.
  * Never mix a stale PostOnce attempt into a newer Direct Post approval.
  */
-export async function postOnceTikTokDraftStates(db: Db, ownerId: string, draftIds: string[]): Promise<Map<string, string>> {
-  const states = new Map<string, string>();
-  if (!draftIds.length) return states;
-  const { data, error } = await db.from("postonce_tiktok_publish_queue")
-    .select("draft_id,status,first_sent_at,approved_content_version")
+export async function postOnceTikTokDraftDetails(db: Db, ownerId: string, draftIds: string[]): Promise<Map<string, PostOnceDraftDetail>> {
+  const details = new Map<string, PostOnceDraftDetail>();
+  if (!draftIds.length) return details;
+  let result = await db.from("postonce_tiktok_publish_queue")
+    .select("draft_id,status,first_sent_at,approved_content_version,failure_code,platform_post_ref,platform_post_url,postonce_target_status,scheduled_at,published_at")
     .eq("owner_user_id", ownerId).in("draft_id", draftIds);
+  if (result.error && isUndefinedColumnError(result.error)) {
+    // Pre-0096 schemas lack platform_post_url / postonce_target_status.
+    result = await db.from("postonce_tiktok_publish_queue")
+      .select("draft_id,status,first_sent_at,approved_content_version,failure_code,platform_post_ref,scheduled_at,published_at")
+      .eq("owner_user_id", ownerId).in("draft_id", draftIds);
+  }
+  const { data, error } = result;
   if (error) {
-    if (isMissingRelationError(error)) return states;
+    if (isMissingRelationError(error)) return details;
     throw new Error("postonce_tiktok_queue_read_failed");
   }
-  if (!data?.length) return states;
+  if (!data?.length) return details;
   const drafts = await db.from("mara_drafts").select("id,content_version")
     .eq("owner_user_id", ownerId).in("id", draftIds);
   if (drafts.error) throw new Error("postonce_tiktok_queue_read_failed");
   const versions = new Map((drafts.data ?? []).map((d: {id: string; content_version: number}) => [String(d.id), Number(d.content_version)]));
   const rank: Record<string, number> = { posting: 1, send_uncertain: 2, unresolved: 3, provider_processing: 4, published: 5 };
+  const toDetail = (row: Record<string, unknown>, status: string): PostOnceDraftDetail => ({
+    status,
+    rawStatus: String(row.status ?? status),
+    failureCode: typeof row.failure_code === "string" && row.failure_code ? row.failure_code : null,
+    platformPostRef: typeof row.platform_post_ref === "string" && row.platform_post_ref ? row.platform_post_ref : null,
+    platformPostUrl: typeof row.platform_post_url === "string" && row.platform_post_url ? row.platform_post_url : null,
+    targetStatus: typeof row.postonce_target_status === "string" && row.postonce_target_status ? row.postonce_target_status : null,
+    scheduledAt: typeof row.scheduled_at === "string" && row.scheduled_at ? row.scheduled_at : null,
+    publishedAt: typeof row.published_at === "string" && row.published_at ? row.published_at : null,
+  });
   for (const row of data) {
-    const id = String(row.draft_id), lock = postOnceDraftLock(row), current = states.get(id);
+    const id = String(row.draft_id), lock = postOnceDraftLock(row), current = details.get(id)?.status;
     if (lock) {
-      if (!current || (rank[lock] ?? 0) > (rank[current] ?? 0)) states.set(id, lock);
+      if (!current || (rank[lock] ?? 0) > (rank[current] ?? 0)) details.set(id, toDetail(row, lock));
     } else if (!rank[current ?? ""] && Number(row.approved_content_version) === versions.get(id)) {
       const status = row.status === "sending" ? "scheduled" : row.status === "reconnect_required" ? "permission_required" : row.status;
-      if (["scheduled", "waiting_for_media", "needs_declaration", "permission_required", "failed", "cancelled"].includes(status)) states.set(id, status);
+      if (["scheduled", "waiting_for_media", "needs_declaration", "permission_required", "failed", "cancelled"].includes(status)) {
+        details.set(id, toDetail(row, status));
+      }
     }
   }
+  return details;
+}
+
+export async function postOnceTikTokDraftStates(db: Db, ownerId: string, draftIds: string[]): Promise<Map<string, string>> {
+  const details = await postOnceTikTokDraftDetails(db, ownerId, draftIds);
+  const states = new Map<string, string>();
+  for (const [id, detail] of details) states.set(id, detail.status);
   return states;
+}
+
+export { postOnceFailureMessage, safeTikTokPostUrl } from "./failure-copy";
+
+/**
+ * Read-only check for whether a workspace has an active (non-revoked) PostOnce
+ * TikTok release row (migrations 0105/0106). Does not import `pilot.ts` or any
+ * sending code, and short-circuits before touching the DB when disabled.
+ */
+export async function hasPostOnceTikTokRelease(
+  db: Db,
+  ownerId: string,
+  enabled: boolean,
+): Promise<boolean> {
+  if (!enabled) return false;
+  try {
+    const { data, error } = await db
+      .from("postonce_tiktok_business_releases")
+      .select("business_id")
+      .eq("owner_user_id", ownerId)
+      .is("revoked_at", null)
+      .limit(1)
+      .maybeSingle();
+    if (error) return false;
+    return Boolean(data);
+  } catch {
+    return false;
+  }
+}
+
+export type PostOnceConnectionSummary =
+  | { state: "unavailable" }
+  | { state: "connected"; username: string | null }
+  | { state: "reconnect_required"; username: string | null }
+  | { state: "not_connected" }
+  | { state: "unreadable" };
+
+/**
+ * Sanitized owner-scoped PostOnce TikTok connection summary for Channels, Home
+ * and Plan. Returns `unavailable` without touching the DB when PostOnce is off,
+ * and never selects credential/account-id columns or claims direct TikTok.
+ */
+export async function readPostOnceTikTokSummary(
+  db: Db,
+  ownerId: string,
+  enabled: boolean,
+): Promise<PostOnceConnectionSummary> {
+  if (!enabled) return { state: "unavailable" };
+  try {
+    const { data, error } = await db
+      .from("postonce_tiktok_connections")
+      .select("status,username")
+      .eq("owner_user_id", ownerId)
+      .maybeSingle();
+    if (error) return isMissingRelationError(error) ? { state: "not_connected" } : { state: "unreadable" };
+    if (!data) return { state: "not_connected" };
+    const status = typeof data.status === "string" ? data.status : "";
+    const username = typeof data.username === "string" && data.username.trim() ? data.username.trim().replace(/^@+/, "") : null;
+    if (status === "connected") return { state: "connected", username };
+    if (status === "reconnect_required") return { state: "reconnect_required", username };
+    return { state: "not_connected" };
+  } catch {
+    return { state: "unreadable" };
+  }
 }

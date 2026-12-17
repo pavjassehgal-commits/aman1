@@ -19,7 +19,7 @@ import {
 } from "./channels";
 import { tikTokQueueLabel } from "@/lib/social/server-drafts";
 import { getTikTokQueueItemsForDrafts } from "@/lib/tiktok/publish-queue";
-import { postOnceTikTokDraftStates } from "@/lib/postonce/in-flight";
+import { postOnceTikTokDraftDetails, postOnceFailureMessage } from "@/lib/postonce/in-flight";
 import { getYouTubeQueueItemsForDrafts } from "@/lib/youtube/publish-queue";
 import { youTubeQueueLabel } from "@/lib/social/server-drafts";
 import { normalizeSelectedSocialChannels, parseWorkflowSlotIdentity, type PlannedContentType } from "./channel-planner";
@@ -407,10 +407,20 @@ export async function loadWorkflowSnapshot(
       .eq("owner_user_id", ownerId).in("draft_id", linkedinIds) : Promise.resolve({ data: [], error: null }),
     getInstagramConnection(admin, ownerId, true),
     // Display confirmed unsent rows too; provider-owned states still lock editing.
-    postOnceTikTokDraftStates(admin, ownerId, tiktokIds),
+    postOnceTikTokDraftDetails(admin, ownerId, tiktokIds),
   ]);
-  for (const [draftId, lock] of postOnceStates) {
-    tiktokQueue.set(draftId, { ...(tiktokQueue.get(draftId) ?? {}), status: lock, failure_message: null } as NonNullable<ReturnType<typeof tiktokQueue.get>>);
+  for (const [draftId, detail] of postOnceStates) {
+    const existing = tiktokQueue.get(draftId);
+    tiktokQueue.set(draftId, {
+      ...(existing ?? {}),
+      status: detail.status,
+      failure_code: detail.failureCode,
+      failure_message: postOnceFailureMessage(detail.failureCode, detail.rawStatus),
+      provider_post_id: detail.platformPostRef ?? existing?.provider_post_id ?? null,
+      provider_status: detail.targetStatus ?? existing?.provider_status ?? null,
+      scheduled_at: detail.scheduledAt ?? existing?.scheduled_at ?? null,
+      published_at: detail.publishedAt ?? existing?.published_at ?? null,
+    } as NonNullable<ReturnType<typeof tiktokQueue.get>>);
   }
   if (assets.error || generations.error || instagramQueue.error || calendar.error || approvals.error || productionActions.error || linkedinQueue.error) {
     throw new Error("workflow_snapshot_read_failed");
