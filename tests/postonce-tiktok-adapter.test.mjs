@@ -517,9 +517,17 @@ test("boundary: only reviewed files import PostOnce modules, and no public env v
     "app/api/integrations/postonce/status/route.ts": ["config", "connect"],
     "app/api/social-drafts/[id]/tiktok-post/route.ts": ["config", "post-sheet", "tiktok-adapter"],
     // Draft screens: a verified PostOnce connection replaces "TikTok isn't connected" (DB read only).
-    "app/app/(shell)/content/[id]/page.tsx": ["connect", "connection-notice"],
+    "app/app/(shell)/content/[id]/page.tsx": ["connect", "connection-notice", "failure-copy"],
     "lib/voom/create-draft.ts": ["connect", "connection-notice"],
     "components/voom/create/CreatePreview.tsx": ["connection-notice"],
+    // Phase 4: read-only PostOnce connection/queue summaries and client-safe failure/label copy (no sending, no secrets).
+    "app/app/(shell)/connections/page.tsx": ["config", "in-flight"],
+    "app/app/(shell)/today/page.tsx": ["config", "in-flight"],
+    "app/app/(shell)/plan/page.tsx": ["config", "in-flight"],
+    "app/app/(shell)/tiktok/page.tsx": ["failure-copy"],
+    "app/api/integrations/tiktok/queue/route.ts": ["config", "failure-copy", "in-flight"],
+    "lib/voom/today-schedule.ts": ["config", "in-flight"],
+    "components/voom/postonce/PostOnceConnectCard.tsx": ["failure-copy"],
     // Single-account pilot: the ONE (unscheduled, CRON_SECRET) route that reaches
     // the worker, only through lib/postonce/pilot's fail-closed gates.
     "app/api/cron/postonce-tiktok-publish/route.ts": ["pilot"],
